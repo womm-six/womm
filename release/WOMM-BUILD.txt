@@ -1,0 +1,6 @@
+womm-rc2: larp v1.3.1-linux-rc.3 line + womm changes, source tree 13c88d06fe42df1fe79e0ecd73fd4781bdae6243 (source/larp-womm-rc2-src.tar.gz, the same tree as the repository's commit)
+larp.exe sha256 51ff44a06cbfa6a5b7b915da3c47ddf9da6eb845408f75a9a3e6a417627ac996
+built with tools/womm/build.sh: cargo xwin build, x86_64-pc-windows-msvc, target-cpu=x86-64-v3, fat LTO, codegen-units=1, lld-link /Brepro, SOURCE_DATE_EPOCH=1767225600
+tool versions: Rust 1.98.1 (rust-toolchain.toml), cargo-xwin 0.24.2, MSVC CRT 14.44.17.14 and Windows SDK 10.0.26100 (cargo-xwin's download), LLVM/LLD 23.1.5, dxc 1.10.2611.19
+compare a build of your own with tools/womm/compare-exe.py (it ignores only the link stamp and the debug-file id)
+runtime files (DLSS, FSR, D3D12 Agility, VC runtime) from larp-v1.3.1-linux-rc.3-linux-FULL.zip; vkd3d-proton = the Proton build's own

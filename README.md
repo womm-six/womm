@@ -111,7 +111,7 @@ Frame generation stays at larp's default of 2x (larp's `run.sh` sets it). For 4x
 
 The accounts behind womm are throwaways. That looks shady, so do not take this README's word for anything: check it yourself, or have an AI agent do it, before you run it.
 
-**What womm changed.** This repository is one commit: the whole source `larp.exe` was built from. The release zip's `source/larp-womm-rc2-src.tar.gz` is the same tree. To see every line womm changed against larp's own v1.3.1-linux-rc.3:
+**What womm changed.** The first commit of this repository is the whole source `larp.exe` was built from (the release zip's `source/larp-womm-rc2-src.tar.gz` is the same tree). The second adds the release's other files in `release/`: the installer, the launcher, the replacement shader sources and the zip's `SHA256SUMS`. To see every line womm changed against larp's own v1.3.1-linux-rc.3:
 
 ```
 git clone https://github.com/larpcity/larp && cd larp
@@ -120,9 +120,9 @@ git diff v1.3.1-linux-rc.3 womm --stat
 git diff v1.3.1-linux-rc.3 womm
 ```
 
-That diff is everything there is to review. Most of it is in `crates/larp-gpu` and `crates/larp-shader`. womm's replacement shaders are in `shaders/` and their sources in the zip's `source/shader-src/`.
+That diff is everything there is to review. Most of it is in `crates/larp-gpu` and `crates/larp-shader`. womm's replacement shaders are in `shaders/` and their sources in `release/shader-src/`.
 
-**What the installer does.** `install-womm.sh` is about 200 lines of bash. It only downloads larp's own release zip from larp's GitHub and refuses it unless the SHA-256 matches. It checks womm's files against `SHA256SUMS` before it copies anything. It needs no root.
+**What the installer does.** `install-womm.sh` (`release/install-womm.sh` here) is about 200 lines of bash. It only downloads larp's own release zip from larp's GitHub and refuses it unless the SHA-256 matches. It checks womm's files against `SHA256SUMS` before it copies anything. It needs no root.
 
 **The exe.** `tools/womm/build.sh` builds `larp.exe` from this source the way the release was built: fixed paths, fixed build date, no clock time. Then compare yours with the release's:
 
@@ -130,7 +130,7 @@ That diff is everything there is to review. Most of it is in `crates/larp-gpu` a
 tools/womm/compare-exe.py target-womm/x86_64-pc-windows-msvc/release/larp.exe /path/to/release/Larp/bin/larp.exe
 ```
 
-It ignores only the link stamp and the debug-file id (20 bytes), which come from a hash of the debug symbols, and those record the folder you built in. Everything else must match byte for byte. Two builds on the release machine, in different folders, matched. Yours matches only with the same tool versions, listed in the zip's `Larp/WOMM-BUILD.txt`. The exe also holds shaders compiled by dxc, and dxc versions differ between distros. If your hash differs, the source diff above is the check that counts.
+It ignores only the link stamp and the debug-file id (20 bytes), which come from a hash of the debug symbols, and those record the folder you built in. Everything else must match byte for byte. Two builds on the release machine, in different folders, matched. Yours matches only with the same tool versions, listed in `release/WOMM-BUILD.txt`. The exe also holds shaders compiled by dxc, and dxc versions differ between distros. If your hash differs, the source diff above is the check that counts.
 
 ## Notes
 
@@ -153,6 +153,6 @@ The rest (upload narrowing, mip slicing, pacing, queue and memory placement work
 
 ## License
 
-GPL-3.0-or-later, the same as larp. See `LICENSE.txt`. The complete source of this build is in `source/`: `larp-womm-rc2-src.tar.gz` (the whole tree `larp.exe` was built from) and `shader-src/` (womm's replacement shader sources). `THIRD-PARTY-NOTICES.txt` lists the code from others that is built into `larp.exe`.
+GPL-3.0-or-later, the same as larp. See `LICENSE` (`LICENSE.txt` in the zip). The complete source of this build is this repository, and in the zip's `source/` folder: `larp-womm-rc2-src.tar.gz` (the whole tree `larp.exe` was built from) and `shader-src/` (womm's replacement shader sources). `THIRD-PARTY-NOTICES.txt` lists the code from others that is built into `larp.exe`.
 
 womm ships no NVIDIA, AMD or Microsoft runtime files and no files from the title. DLSS, FSR, the D3D12 Agility runtime and the Visual C++ runtime come from larp's own package. `d3dcompiler_47.dll` is installed by larp's `setup.sh`.
