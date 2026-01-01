@@ -1542,6 +1542,102 @@ impl Module {
         }).collect()
     }
 
+    /// LOCAL (womm helper, `LARP_HELPER_NONUNIFORM`): marks non-uniform every view or
+    /// sampler heap handle (`createHandleFromHeap`) whose index depends, through the values
+    /// that compute it, on one of `seeds` (the selects where a pixel program's helper lane
+    /// keeps its own value of a waterfall loop's first-lane read, `Lower::helper_reads_own`).
+    /// Such an index can differ between the lanes of one pass of the loop: the active lanes
+    /// with the first lane's value plus every helper lane with its own. Unmarked, NVIDIA may
+    /// take one lane's index for all of them (#1118's class). A wave operation that gives
+    /// every lane one value (first-lane read, ballot, any/all/all-equal) ends the dependence;
+    /// a handle, and what is read through it, carries it on. Returns how many handles it marked.
+    pub(crate) fn mark_nonuniform_from(&mut self, seeds: &[V]) -> usize {
+        let mut tainted = vec![false; self.insts.len()];
+        let mut any = false;
+        for s in seeds {
+            if let V::Inst(i) = *s {
+                tainted[i as usize] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return 0;
+        }
+        // calls whose result is one value for the whole wave
+        let stops: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("waveReadLaneFirst")
+                    || name == "waveActiveBallot"
+                    || name == "waveAnyTrue"
+                    || name == "waveAllTrue"
+                    || name.starts_with("waveActiveAllEqual")
+            })
+            .collect();
+        let heap = self.func_ids.get("dx.op.createHandleFromHeap").copied();
+        let is_t = |t: &[bool], v: &V| matches!(*v, V::Inst(i) if t[i as usize]);
+        // forward to a fixed point (phis carry values around loops)
+        loop {
+            let mut changed = false;
+            for (i, inst) in self.insts.iter().enumerate() {
+                if tainted[i] {
+                    continue;
+                }
+                let t = &tainted;
+                let dep = match &inst.op {
+                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_t(t, a) || is_t(t, b),
+                    Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => is_t(t, a),
+                    Op::Select(c, a, b) => is_t(t, c) || is_t(t, a) || is_t(t, b),
+                    // (a handle made from such an index is one too: what is read through
+                    // it, its size say, differs between those lanes)
+                    Op::Call(f, args) => {
+                        !stops.get(*f as usize).copied().unwrap_or(false)
+                            && args.iter().any(|a| is_t(t, a))
+                    }
+                    Op::Phi(incoming) => incoming.iter().any(|(v, _)| is_t(t, v)),
+                    Op::Gep(_, p, ix) => is_t(t, p) || ix.iter().any(|a| is_t(t, a)),
+                    Op::AtomicRmw(_, p, v) => is_t(t, p) || is_t(t, v),
+                    Op::CmpXchg(p, a, b) => is_t(t, p) || is_t(t, a) || is_t(t, b),
+                    Op::Store(..) => false,
+                };
+                if dep {
+                    tainted[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let Some(heap) = heap else {
+            return 0;
+        };
+        // (args: opcode, index, sampler heap, non-uniform)
+        let found: Vec<usize> = (0..self.insts.len())
+            .filter(|&i| match &self.insts[i].op {
+                Op::Call(f, args) => {
+                    *f == heap
+                        && args.len() == 4
+                        && self.int_value(args[3]) == Some(0)
+                        && matches!(args[1], V::Inst(j) if tainted[j as usize])
+                }
+                _ => false,
+            })
+            .collect();
+        if found.is_empty() {
+            return 0;
+        }
+        let yes = self.bool(true);
+        for &i in &found {
+            if let Op::Call(_, args) = &mut self.insts[i].op {
+                args[3] = yes;
+            }
+        }
+        found.len()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

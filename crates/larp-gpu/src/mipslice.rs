@@ -160,6 +160,8 @@ pub(crate) struct Call {
     cut_us: u64,
     trim_us: u64,
     record_us: u64,
+    /// womm tex: [`Call::record_us`]'s parts.
+    split: crate::texedge::Split,
     remake_us: u64,
     slots: u64,
     kinds: [u32; 3],
@@ -184,6 +186,7 @@ impl Call {
             cut_us: 0,
             trim_us: 0,
             record_us: 0,
+            split: crate::texedge::Split::default(),
             remake_us: 0,
             slots: 0,
             kinds: [0; 3],
@@ -314,8 +317,14 @@ impl Call {
     }
 
     /// The list was recorded and submitted.
-    pub(crate) fn recorded(&mut self, us: u64) {
+    pub(crate) fn recorded(&mut self, us: u64, split: crate::texedge::Split) {
         self.record_us = us;
+        self.split = split;
+    }
+
+    /// µs spent making textures so far ([`Call::make`]).
+    pub(crate) fn texture_us(&self) -> u64 {
+        self.texture_us
     }
 
     /// `slots` slots were made again in `us`.
@@ -364,7 +373,7 @@ impl Call {
             "womm hitch: a mip handles' send took {:.1} ms on the submit thread: ops {} taken, {} sent \
              (uploads {}, card copies {}, exchanges {}; forced past the slice {}), {} carried to the next \
              submission; textures made {} in {:.1} ms (longest {:.1} ms); the host textures' heaps {} MB meanwhile \
-             (64-MB heaps made, any thread); slots made again {} in {:.1} ms; list record + submit {:.1} ms ({}); \
+             (64-MB heaps made, any thread); slots made again {} in {:.1} ms; list record + submit {:.1} ms ({}; {}); \
              cut {:.1} ms, kept textures' trim {:.1} ms; {}; {}; since the last line {} more over {} ms (longest {:.1} ms)",
             ms(us),
             self.taken,
@@ -386,6 +395,7 @@ impl Call {
                 Some(false) => "graphics queue",
                 None => "nothing sent",
             },
+            self.split.said(),
             ms(self.cut_us),
             ms(self.trim_us),
             pieces(),
@@ -518,7 +528,7 @@ fn burst_nowait_said(s: &Burst) -> String {
         "womm mip-nowait ({}): ops that must go {must}, they depend on {deps} (with a texture not made {unready}), \
          made ops besides {ready} (past a waiting op {past}); textures made on the sends {} ({:.1} ms); since the last \
          such line made ahead {} ({:.1} ms, longest {:.1} ms), found made {}, made on a send {} ({:.1} ms, longest {:.1} \
-         ms)",
+         ms); womm tex: shown taken first {}, one at a time over the target {}",
         if a::on() { "LARP_MIPS_NOWAIT on" } else { "LARP_MIPS_NOWAIT off" },
         s.made[0],
         s.made[1] as f64 / 1e3,
@@ -529,6 +539,8 @@ fn burst_nowait_said(s: &Burst) -> String {
         c[a::ON_SEND],
         c[a::ON_SEND_US] as f64 / 1e3,
         c[a::ON_SEND_LONGEST] as f64 / 1e3,
+        c[a::SHOWN_FIRST],
+        c[a::GATED],
     )
 }
 

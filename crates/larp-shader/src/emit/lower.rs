@@ -10352,7 +10352,14 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
-        self.s.m.select(c, helper, own, first)
+        let r = self.s.m.select(c, helper, own, first);
+        // LOCAL (womm helper): a heap index made from `r` differs between the lanes of the
+        // loop's first pass (the first lane's value and every helper lane's own): marked
+        // non-uniform at the end (`LARP_HELPER_NONUNIFORM`, `Module::mark_nonuniform_from`).
+        if super::shader::helper_nonuniform() {
+            self.s.helper_own.push(r);
+        }
+        r
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, whether it has such a

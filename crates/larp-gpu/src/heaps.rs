@@ -49,7 +49,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -170,16 +170,49 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// A take is making a heap of this kind now (`LARP_HEAP_SINGLE`).
+    making: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, making: false },
+    Pool { heaps: Vec::new(), refused: false, making: false },
+    Pool { heaps: Vec::new(), refused: false, making: false },
+    Pool { heaps: Vec::new(), refused: false, making: false },
 ]);
+
+/// Told when a take that made a heap is done (installed or refused).
+static MADE: Condvar = Condvar::new();
+
+/// Takes that waited for another's heap instead of making their own.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_HEAP_SINGLE` (on by default; `0`/`off` turns it off): one take at a
+/// time makes a heap of a kind; the others short of room wait for it and cut
+/// their piece from it. Off, every take short of room makes its own: in a
+/// burst a dozen threads each made a 128 MiB heap of PC memory at once, and
+/// the driver, pinning the pages one heap after another, held every driver
+/// call of the process for 0.1-1 s (the short freezes it caused), the heaps
+/// left over being released together a moment later.
+fn single() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_HEAP_SINGLE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+        tracing::info!(on, "perf: heaps of placed buffers are made one at a time per kind (LARP_HEAP_SINGLE)");
+        on
+    })
+}
+
+/// Clears the kind's `making` and wakes the takes waiting on it.
+fn made_done(pools: &mut [Pool; 4], kind: Kind) {
+    pools[kind as usize].making = false;
+    MADE.notify_all();
+}
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -200,31 +233,50 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. With `LARP_HEAP_SINGLE` (the default) a take short of
+/// room while another makes a heap of the kind waits for it and looks again;
+/// without, two takes short of room at once make a heap each, and one that
+/// empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let single = single();
     {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.free.fit(len)?;
-                Some((h.free.bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
-        }
-        if pool.refused {
-            return None;
+        let mut waited = false;
+        loop {
+            let pool = &mut pools[kind as usize];
+            let fullest = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    let h = h.as_ref()?;
+                    let (at, n) = h.free.fit(len)?;
+                    Some((h.free.bytes, i, at, n))
+                })
+                .min_by_key(|&(free, ..)| free);
+            if let Some((_, i, at, n)) = fullest
+                && let Some(h) = pool.heaps[i].as_mut()
+            {
+                h.free.take(at, n, len);
+                return Some((h.heap.clone(), i, at));
+            }
+            if pool.refused {
+                return None;
+            }
+            if !(single && pool.making) {
+                pool.making = single;
+                break;
+            }
+            // Another take is making a heap of this kind: wait for it, then look again.
+            if !waited {
+                waited = true;
+                let n = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() {
+                    tracing::info!(kind = kind as usize, waited = n, "heaps: a take waited for another's heap instead of making one");
+                }
+            }
+            pools = MADE.wait(pools).unwrap_or_else(|e| e.into_inner());
         }
     }
     let desc = D3D12_HEAP_DESC {
@@ -248,6 +300,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
+        made_done(&mut pools, kind);
         let pool = &mut pools[kind as usize];
         if !pool.refused {
             pool.refused = true;
@@ -268,6 +321,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free: Free::first_taken(HEAP, len),
     };
     let mut pools = pools();
+    made_done(&mut pools, kind);
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {

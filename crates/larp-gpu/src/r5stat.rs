@@ -61,7 +61,7 @@ pub(crate) fn pieces() -> String {
     let env = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_owned());
     format!(
         "womm pieces: {}; layer: LARP_NOCOPY {}, LARP_RT_FAST_TRACE {}, LARP_LIST_PAD {}, \
-         LARP_SUBMIT_CHUNK {}, LARP_PRELOAD_LAZY {}, LARP_BARRIER_NARROW {}, counters {}/{}, LARP_EI_STATS {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}",
+         LARP_SUBMIT_CHUNK {}, LARP_PRELOAD_LAZY {}, LARP_BARRIER_NARROW {}, counters {}/{}, LARP_EI_STATS {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}; {}",
         larp_shader::emit::pieces(),
         crate::heapfeed::nocopy_level(),
         b(crate::rt::fast_trace()),
@@ -82,6 +82,32 @@ pub(crate) fn pieces() -> String {
         fog_pieces(),
         crate::uploadwait::pieces(),
         crate::mipsahead::piece(),
+        crate::rt::range_guard_piece(),
+        crate::poolheap::alias_piece(),
+        crate::vramcut::piece(),
+        crate::host::sendprep::piece(),
+        crate::rt::index_reuse_piece(),
+        helper_pieces(),
+        cpu_pieces(),
+    )
+}
+
+/// womm: CPU-side ports from other forks (all runtime-only, exact).
+fn cpu_pieces() -> String {
+    format!(
+        "womm cpu: LARP_USES_CACHE {}, LARP_SLOT_RETURN_SPLIT {}, LARP_JOIN_WAKE {}",
+        b(crate::host::uses_cache()),
+        b(crate::descriptor::host::slot_return_split()),
+        std::env::var("LARP_JOIN_WAKE").unwrap_or_else(|_| "unset".to_owned()),
+    )
+}
+
+/// womm helper: pixel waterfall heap handles indexed by a helper lane's own value marked
+/// non-uniform (translation).
+fn helper_pieces() -> String {
+    format!(
+        "helper: LARP_HELPER_NONUNIFORM {} (translation)",
+        b(larp_shader::emit::helper_nonuniform()),
     )
 }
 
@@ -99,8 +125,9 @@ fn fog_pieces() -> String {
 /// in-play pipeline waits spent their time on.
 fn r9_hitch_pieces() -> String {
     format!(
-        "womm hitch: {}, slow mip send line over 30 ms, FG no-picture stretch line, pipeline wait split",
+        "womm hitch: {}, slow mip send line over 30 ms, FG no-picture stretch line, pipeline wait split; {}",
         crate::mipslice::pieces(),
+        crate::texedge::pieces(),
     )
 }
 

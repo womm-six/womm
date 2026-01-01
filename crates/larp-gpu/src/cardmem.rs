@@ -164,7 +164,12 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
-    let asked = ASKED.load(Relaxed);
+    crate::texedge::ballast(host);
+    crate::texedge::start_sampler();
+    let asked = match (ASKED.load(Relaxed), crate::texedge::budget_cap()) {
+        (0, cap) | (cap, 0) => cap,
+        (a, cap) => a.min(cap),
+    };
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
@@ -174,9 +179,11 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    let over = l.figures.is_some_and(|f| f.used > f.target());
+    if over {
         add(LOOKS_OVER, 1);
     }
+    OVER_TARGET.store(over, Relaxed);
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     if let Some(f) = figures {
@@ -187,6 +194,15 @@ fn look() -> (Option<Figures>, u64) {
     crate::texheap::keep_spares(spare_blocks(figures));
     crate::texheap::release_aged_spares();
     (figures, heaps)
+}
+
+/// Whether the last look found the use over the target; read with no lock
+/// (womm vram-cut: `crate::pieces` gives empty large buffers back only
+/// then).
+static OVER_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn over_target() -> bool {
+    OVER_TARGET.load(Relaxed)
 }
 
 /// vram-creep: how near the budget the use may come before a look counts
@@ -264,10 +280,21 @@ pub(crate) const SPARES_TIGHT: usize = 2;
 /// [`SPARES_TIGHT`]. Said to the allocator at each look (`crate::texheap`
 /// `keep_spares`), the one place the layer reads the use against the
 /// target once a frame.
+///
+/// womm vram-cut (`LARP_SPARES_EDGE`, on unless `=0`): with the use at
+/// the budget's edge ([`EDGE`]) none is kept
+/// (`crate::vramcut::plan::spares`); the empty heaps still go only after
+/// their age.
 pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
     match figures {
-        Some(f) if f.used <= f.target() => SPARES_ROOM,
-        _ => SPARES_TIGHT,
+        Some(f) => crate::vramcut::plan::spares(
+            f.used <= f.target(),
+            edge_of(None, &f).0,
+            crate::vramcut::spares_edge(),
+            SPARES_ROOM,
+            SPARES_TIGHT,
+        ),
+        None => SPARES_TIGHT,
     }
 }
 
@@ -352,30 +379,194 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// title's resources share pages (`crate::poolheap`), as far as is known
+/// now: on a UMA host (its card memory is the system's), on a card whose
+/// budget is under [`share_under`], and from the first placement of the pool
+/// whose members need it ([`share_pool_of`]). Sharing saves memory and
+/// nothing else, so a card with room keeps a host copy of its own for each
+/// resource.
+///
+/// `LARP_ALIAS_SHARE` (womm; upstream bd6d34c2 #6148 + 59e52248 #6272):
+/// `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no` says it for the run,
+/// whatever the card; `auto` takes upstream's rule (a budget under 16 GiB
+/// under Wine, so a 16 GB card shares; by need on a discrete NVIDIA card on
+/// native Windows); **unset keeps the 10 GiB rule** (a budget under 10 GiB, so a
+/// 16 GB card does not share). The pooled textures the title discards for
+/// its shaders are given zeros (`crate::barriers`, upstream 3f516a15 #6271).
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+    share_pool_why().is_some()
+}
+
+/// As [`share_pool`], with the reason.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    by_card().or_else(|| BY_NEED.get().copied())
+}
+
+/// Why the pool shares by the card alone ([`share_decision`]), if it does.
+fn by_card() -> Option<&'static str> {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => {
-            if crate::host::is_uma_if_ready() {
-                *BY_BUDGET.get_or_init(|| true)
-            } else {
-                figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER))
+    static DECIDED: std::sync::OnceLock<Option<&str>> = std::sync::OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
+    }
+    let asked = share_asked();
+    // The look at the system is taken only when nothing above it decides.
+    let uma = asked.is_none() && crate::host::is_uma_if_ready();
+    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
+    let wine = crate::host::on_wine();
+    let decision = share_decision(asked, uma, budget, wine, share_auto())?;
+    *DECIDED.get_or_init(|| {
+        match decision.source {
+            ShareSource::Override => tracing::info!(
+                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE set)",
+                if decision.share { "on" } else { "off" }
+            ),
+            ShareSource::Uma => {
+                tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
             }
+            ShareSource::Budget { budget, threshold } => tracing::info!(
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {wine}, rule {}){}; \
+                 LARP_ALIAS_SHARE=1, 0 or auto sets it",
+                if decision.share { "on" } else { "off" },
+                budget >> 20,
+                threshold >> 20,
+                if share_auto() { "auto (upstream)" } else { "10 GiB" },
+                // Whether a pool of any size would share here by its need:
+                // the line of its layout then says the opposite of "off".
+                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
+                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                } else {
+                    String::new()
+                }
+            ),
         }
+        decision.share.then(|| decision.source.why())
     })
+}
+
+/// What `LARP_ALIAS_SHARE` says, if anything: `None` when unset, `auto` or
+/// unrecognised.
+fn share_asked() -> Option<bool> {
+    *ALIAS_SHARE_WORD
+}
+
+/// `LARP_ALIAS_SHARE=auto`: upstream's rule ([`share_under`] 16 GiB under
+/// Wine, [`may_share_by_need`]) instead of the 10 GiB one.
+pub(crate) fn share_auto() -> bool {
+    static AUTO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("LARP_ALIAS_SHARE").is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("auto"))
+    });
+    *AUTO
+}
+
+static ALIAS_SHARE_WORD: std::sync::LazyLock<Option<bool>> =
+    std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
+
+/// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
+/// surrounding whitespace ignored). Blank, `auto` or unrecognised values
+/// return `None` so the automatic budget rule applies ([`share_under`]).
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in(
+        "LARP_ALIAS_SHARE",
+        value,
+        &["1", "true", "on", "yes", "0", "false", "off", "no", "auto"],
+    ) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether [`share_pool`] may still become true by what a placement of the
+/// pool needs ([`share_pool_of`]): only there is a placement's need worked
+/// out before its members get memory of their own. A discrete NVIDIA card's
+/// on Windows' own driver: no other was measured sharing above
+/// [`share_under`]. Not before there are figures to go by. (womm: only
+/// with `LARP_ALIAS_SHARE=auto`; never under Wine.)
+pub(crate) fn may_share_by_need() -> bool {
+    // Asked for every member placed while the pool does not share; the
+    // card is the same one for the run.
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    share_auto()
+        && share_asked().is_none()
+        && figures().is_some()
+        && !crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
+}
+
+/// Whether the members of a placement of the pool share memory, whose host
+/// copies come to `own` bytes with memory of their own each: the reason, if
+/// they do. Asked once for a placement, before any host copy of it is made.
+/// Once one shares, every later one does. `budget`: the card's
+/// ([`figures`]), as the caller read it for the line it logs, so the line
+/// and the decision go by one figure.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+    share_pool_why().or_else(|| {
+        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        Some(*BY_NEED.get_or_init(|| why))
+    })
+}
+
+/// Set by the first placement of the pool that shares by its need
+/// ([`share_pool_of`]).
+static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// [`share_pool_of`]'s rule past the card's own ([`share_decision`]): why a
+/// pool shares whose members come to `own` bytes with memory of their own
+/// each, on a card with `budget`. `by_need`: the card is one whose pool
+/// shares by what it needs ([`may_share_by_need`]). Only under
+/// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
+fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+        .then_some("memory of their own each would take too much of the card's budget")
+}
+
+/// What decided [`share_pool`], for the log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSource {
+    /// `LARP_ALIAS_SHARE`.
+    Override,
+    /// The host is UMA.
+    Uma,
+    /// The card's budget against the threshold, both in bytes.
+    Budget { budget: u64, threshold: u64 },
+}
+
+impl ShareSource {
+    /// The reason in words, for the line of the pool's layout
+    /// (`crate::poolheap`).
+    fn why(self) -> &'static str {
+        match self {
+            ShareSource::Override => "LARP_ALIAS_SHARE",
+            ShareSource::Uma => "the card's memory is the system's",
+            ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+        }
+    }
+}
+
+/// [`share_pool`]'s answer and what decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareDecision {
+    share: bool,
+    source: ShareSource,
+}
+
+/// [`share_pool`]'s rule, in the order it applies: the override, then a UMA
+/// host, then the card's `budget` against [`share_under`] (`auto`:
+/// upstream's thresholds). `None` when only the budget could decide and
+/// there are no figures yet.
+fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool, auto: bool) -> Option<ShareDecision> {
+    if let Some(share) = asked {
+        return Some(ShareDecision { share, source: ShareSource::Override });
+    }
+    if uma {
+        return Some(ShareDecision { share: true, source: ShareSource::Uma });
+    }
+    let budget = budget?;
+    let threshold = share_under(wine, auto);
+    Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -383,6 +574,30 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// The budget under which the alias pool's host copies share memory under
+/// Wine with `LARP_ALIAS_SHARE=auto` ([`share_pool`]). A budget is under its
+/// card's size, so a card of 16 GB is under this line and shares.
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+/// The budget under which the alias pool's host copies share memory.
+fn share_under(wine: bool, auto: bool) -> u64 {
+    if wine && auto { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
+
+/// The percentage of the budget past which the members of the alias pool
+/// share memory on a larger card ([`shares_by_need`]). What they come to
+/// follows the sizes the title renders at: as a Series X about half of a
+/// 12 GB card's budget at native 4K and three tenths of it at 1440p, where a
+/// session without sharing went over the budget; an estimated 1.8 GB as a
+/// Series S at 1080p. The line of the pool's layout (`crate::poolheap`)
+/// says the figure for a run.
+const SHARE_OVER: u64 = 25;
+
+/// The budget from which the alias pool no longer shares by what it needs
+/// ([`shares_by_need`]). A budget is under its card's size, so a card of
+/// 16 GB is under this line and one of 20 GB or more is not.
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -489,7 +704,15 @@ mod tests {
     fn few_heaps_are_kept_once_the_use_passes_the_target() {
         let target = figures(16 * GB, 0).unwrap().target();
         assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
-        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB - super::EDGE - 1)), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn no_heap_is_kept_at_the_budgets_edge() {
+        // womm vram-cut, `LARP_SPARES_EDGE` unset: on.
+        use crate::vramcut::plan::SPARES_EDGE;
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_EDGE);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB - super::EDGE)), SPARES_EDGE);
     }
 
     #[test]
@@ -518,6 +741,92 @@ mod tests {
         assert_eq!(edge_of(Some(12_381 << 20), &f).1, 1_074 << 20);
         assert_eq!(edge_of(Some(14 * GB), &f).1, 0);
         assert_eq!(edge_of(None, &f).1, 0);
+    }
+
+    /// What [`super::share_decision`] answers for a card's budget, with upstream's rule (`auto`) or the 10 GiB one.
+    fn shares(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool, auto: bool) -> Option<bool> {
+        super::share_decision(asked, uma, budget, wine, auto).map(|d| d.share)
+    }
+
+    #[test]
+    fn alias_pool_shares_below_16_gib_under_wine_with_auto_and_below_10_gib_otherwise() {
+        let gib = |n: u64| n << 30;
+        // auto, Wine: a 12 GiB card shares; a 16 GB card's budget (about 15 GiB) shares.
+        assert_eq!(shares(None, false, Some(gib(10) + (300 << 20)), true, true), Some(true));
+        assert_eq!(shares(None, false, Some(gib(12)), true, true), Some(true));
+        assert_eq!(shares(None, false, Some(gib(16) - 1), true, true), Some(true));
+        assert_eq!(shares(None, false, Some(gib(15) + (512 << 20)), true, true), Some(true));
+        // This PC's budgets (13.6-14.5 GB) share with auto.
+        assert_eq!(shares(None, false, Some(13_594 << 20), true, true), Some(true));
+        assert_eq!(shares(None, false, Some(gib(16)), true, true), Some(false));
+        assert_eq!(shares(None, false, Some(gib(24)), true, true), Some(false));
+        // Unset (the 10 GiB rule), Wine: 10 GiB as before, so this PC does not share.
+        assert_eq!(shares(None, false, Some(13_594 << 20), true, false), Some(false));
+        assert_eq!(shares(None, false, Some(gib(12)), true, false), Some(false));
+        assert_eq!(shares(None, false, Some(gib(10) - 1), true, false), Some(true));
+        // Native: 10 GiB either way.
+        for auto in [false, true] {
+            assert_eq!(shares(None, false, Some(gib(12)), false, auto), Some(false));
+            assert_eq!(shares(None, false, Some(gib(10)), false, auto), Some(false));
+            assert_eq!(shares(None, false, Some(gib(10) - 1), false, auto), Some(true));
+            assert_eq!(shares(None, false, None, true, auto), None);
+            assert_eq!(shares(None, false, None, false, auto), None);
+        }
+    }
+
+    #[test]
+    fn alias_pool_override_wins_both_ways_and_uma_always_shares() {
+        let gib = |n: u64| n << 30;
+        for wine in [false, true] {
+            for auto in [false, true] {
+                for budget in [None, Some(gib(8)), Some(gib(12)), Some(gib(24))] {
+                    assert_eq!(shares(Some(true), false, budget, wine, auto), Some(true));
+                    assert_eq!(shares(Some(false), false, budget, wine, auto), Some(false));
+                    assert_eq!(shares(Some(false), true, budget, wine, auto), Some(false));
+                    assert_eq!(shares(None, true, budget, wine, auto), Some(true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alias_share_words_parse() {
+        use super::parse_alias_share_override as p;
+        let os = |s: &str| std::ffi::OsString::from(s);
+        assert_eq!(p(Some(&os("1"))), Some(true));
+        assert_eq!(p(Some(&os(" On "))), Some(true));
+        assert_eq!(p(Some(&os("0"))), Some(false));
+        assert_eq!(p(Some(&os("off"))), Some(false));
+        assert_eq!(p(Some(&os("auto"))), None);
+        assert_eq!(p(Some(&os(""))), None);
+        assert_eq!(p(None), None);
+    }
+
+    #[test]
+    fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
+        use super::shares_by_need;
+        let mb = |n: u64| n << 20;
+        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
+        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+    }
+
+    #[test]
+    fn a_sharing_decision_gives_its_reason_in_words() {
+        let gib = |n: u64| n << 30;
+        let why = |asked, uma, budget, wine, auto| {
+            super::share_decision(asked, uma, budget, wine, auto).filter(|d| d.share).map(|d| d.source.why())
+        };
+        assert_eq!(why(Some(true), false, None, false, false), Some("LARP_ALIAS_SHARE"));
+        assert_eq!(why(None, true, None, false, false), Some("the card's memory is the system's"));
+        assert_eq!(why(None, false, Some(gib(8)), false, false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), true, true), Some("the card's budget is under 16 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), true, false), None);
+        assert_eq!(why(Some(false), true, Some(gib(8)), true, true), None);
     }
 
     #[test]

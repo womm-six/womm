@@ -435,14 +435,32 @@ fn figures() -> Vec<Figure> {
         out.push(Figure::count("the streamed textures' heaps empty and kept", spare));
         out.push(Figure::bytes("in heaps of one texture", all.saturating_sub(pooled)));
     }
-    if let Some([large, free, empty]) = crate::pieces::large_fill() {
+    if let Some([large, free, empty, most]) = crate::pieces::large_fill() {
         out.push(Figure::count("geometry's large buffers", large));
         out.push(Figure::bytes("free in geometry's large buffers", free));
         out.push(Figure::count("geometry's large buffers empty", empty));
+        // womm geo-pack: how near the emptiest one holding a piece is
+        // to emptying.
+        out.push(Figure::bytes("free in the emptiest geometry large buffer with a piece", most));
     }
+    // womm vram-cut: what the late-read guards hold now (in the pools
+    // above; the minute line had them only in the grace's own line), and
+    // the large geometry buffers given back (`LARP_GEOMETRY_GIVE_BACK`).
+    let [title_grace, streamed_grace] = crate::host::grace_bytes();
+    out.push(Figure::bytes("title texture objects in their grace", title_grace));
+    out.push(Figure::bytes("streamed textures in their grace", streamed_grace));
+    out.push(Figure::count("geometry's large buffers given back", crate::vramcut::gave_back_count()));
+    // womm geo-pack: pieces placed by `LARP_GEOMETRY_PACK`, large
+    // buffers emptied, and the bytes given back, since the start.
+    let [packed, emptied, returned] = crate::vramcut::pack_counts();
+    out.push(Figure::count("geometry pieces placed by the pack", packed));
+    out.push(Figure::count("geometry's large buffers emptied", emptied));
+    out.push(Figure::bytes("geometry's large buffers' bytes given back", returned));
     let [edge, rise] = crate::cardmem::edge_counts();
     out.push(Figure::count("looks within 128 MB of the budget", edge));
     out.push(Figure::bytes("the largest rise of the use between two looks", rise));
+    // womm tex (`LARP_TEX_COMPACT`): the compaction's counts, with it on.
+    out.extend(crate::texcompact::figures());
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));

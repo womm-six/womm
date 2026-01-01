@@ -9,6 +9,11 @@ use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
+fn reverb_finite() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_REVERB_FINITE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Circular ring index `delay` partitions behind `head` (`0 <= delay < len`).
 #[inline(always)]
 fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
@@ -82,6 +87,22 @@ impl ConvolutionState {
 
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
+        // womm (`LARP_REVERB_FINITE=1`, vodka 0.7.1 / larpcity #5132): one NaN or Inf in the
+        // input would stay in the spectrum ring for the whole impulse response (seconds of NaN
+        // reverb). Zero non-finite samples. Finite input gives the same output.
+        let clean: [f32; BLOCK_SIZE];
+        let input: &[f32; BLOCK_SIZE] = if reverb_finite() && !input.iter().all(|s| s.is_finite()) {
+            let mut c = *input;
+            for s in &mut c {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+            }
+            clean = c;
+            &clean
+        } else {
+            input
+        };
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
 
         let plan = fft_plan();

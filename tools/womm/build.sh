@@ -28,7 +28,7 @@ REMAP="$REMAP --remap-path-prefix=$RUSTUP_HOME_DIR/toolchains=/rustup/toolchains
 REMAP="$REMAP --remap-path-prefix=$XWIN_DIR=/xwin"
 export RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=/Brepro $REMAP"
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 LARP_BUILD_LTO=fat-cgu1
-export LARP_BUILD=womm-rc2 LARP_COMMIT=womm-rc2
+export LARP_BUILD=womm-rc3 LARP_COMMIT=womm-rc3
 export SOURCE_DATE_EPOCH=1767225600 TZ=UTC
 cargo xwin build --locked --profile release --target x86_64-pc-windows-msvc -p larp
 EXE=$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/larp.exe

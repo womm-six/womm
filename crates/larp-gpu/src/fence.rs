@@ -207,6 +207,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() {
+                // womm: the signal may still be queued for
+                // `larp-submit-ahead`, behind submissions not sent yet.
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
                 crate::host::settle_for_fence();
             }
         });

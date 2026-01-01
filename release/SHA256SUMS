@@ -1,6 +1,6 @@
 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  ./LICENSE.txt
-287b41bfe93576bb749cac7692ede41acdc0b0621dfcb0e00b0865540318dcae  ./Larp/WOMM-BUILD.txt
-51ff44a06cbfa6a5b7b915da3c47ddf9da6eb845408f75a9a3e6a417627ac996  ./Larp/bin/larp.exe
+05242a2f09084c25d00b9774d3dcc6c3e135e0f8f7edb5a8989348c3035f16bd  ./Larp/WOMM-BUILD.txt
+56d5c7b8ec578b34f333c12cf263625124fa536cd672134ab9fc0da70ca4333e  ./Larp/bin/larp.exe
 1215967e937520b2ffae88cbd16c43ab474a1cd250068e7a6a20cfc2db1655b8  ./Larp/bin/shader-replace/002e93a6cc2aa355.compute.dxil
 6966a9bf74af8a97bd952c3130005f3454dd7bbd10531dcb146c7825ef1fa9b4  ./Larp/bin/shader-replace/002e93a6cc2aa355.compute.interface
 0694d3cf4d668885086090694e2df4e54acd1b50ec8faba2c91b3738da7bc890  ./Larp/bin/shader-replace/002e93a6cc2aa355.compute.views
@@ -264,11 +264,11 @@ c683afa4fabec4a5483a3b68be21747e998dcb50342cb2879fb389d9b3fab23c  ./Larp/bin/sha
 2dc64879aaa5cdd549ecf0e4e89a8876380937ada004dfdff841f692e681c2e6  ./Larp/bin/shader-replace/rt-counts/heap-2097152/41d9434155880e8a.compute.dxil
 0b21d068cf6231099bd3020dbc3fbeb0188aa39c265e4cb0003f16334e2b92c2  ./Larp/bin/shader-replace/rt-counts/heap-2097152/6d7fe7745ab9c6d8.compute.dxil
 2f36b793737b581907070bdb7d68f6369f433e5877a9ff0f8596fc81bbbd868c  ./Larp/bin/shader-replace/rt-counts/heap-2097152/8e5d070d8d4793ea.compute.dxil
-584d190c3b5e73fb1e3e7a2dd78db90286f443dbb23bf0df1fae0476b037730d  ./Larp/womm-play.sh
-cf43d982602d96d0d731bd3db58b5bd0408c248ea748b3cfa9959264d03f26d6  ./README.md
+9753320ad728d471c9323e99a8c994acca90bddbc28f55af7b875599d659d957  ./Larp/womm-play.sh
+414d2d53c1ca2b3e9af1f312a621008b35bde4ab06b3c882e403357b375d7a5e  ./README.md
 14fc5fb13f556c0bc5664dde957e45cfd30b49044168744068661cdc14000fa9  ./THIRD-PARTY-NOTICES.txt
 b265a1db4d77c7e97fada732d90239cd5c9acd71e0564142778e09c676eee0a9  ./install-womm.sh
-9c93deadbaa26e32245b39d5445788eceafd1cc15de2b8804e4fb56fec0c01a9  ./source/larp-womm-rc2-src.tar.gz
+fc61de1b0913564097f2cd7014e07faada165ac9135c8053cc0ac079776ef443  ./source/larp-womm-rc3-src.tar.gz
 4916569e4fb5dfce6df79bf1f46b30356497037f59bd1af33a20ef650bd6bff0  ./source/shader-src/002e93a6cc2aa355.compute.hlsl
 e72e88d89a68ab49962f32f6038ae9c66c01e06dd754cec7b4ad9ca479d8fc8d  ./source/shader-src/07c93bfb77fecebb.compute.hlsl
 02eb4440e3181e56904942181750b44e56e59c6325ca0778b79ba1ca9224deab  ./source/shader-src/07fb4c723c4241ed.compute.hlsl

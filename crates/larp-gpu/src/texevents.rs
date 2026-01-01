@@ -447,6 +447,10 @@ pub(crate) struct Hosted {
     sent: AtomicU64,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
+    /// womm tex: a mip-ahead thread is making it (`crate::mipsahead`):
+    /// an ask that finds it unmade waits for that thread, timed
+    /// (`crate::texedge::waited`).
+    making: AtomicBool,
     /// Its entry left the registry (released, or replaced by a later event
     /// at its address): a slot held for it is decided again ([`due`]). A
     /// mip handle's texture may be the entry of several handles at once, and
@@ -466,6 +470,10 @@ pub(crate) struct Hosted {
     /// The view words of the event that described it ([`placed`]): the
     /// view made ahead when the texture is made.
     first_view: OnceLock<[u32; 10]>,
+    /// womm tex (`LARP_TEX_COMPACT`, `crate::texcompact`): the heap of
+    /// the layer's pools its texture was placed in, noted at its making
+    /// with the switch on; 0: none of them, not made, or the switch off.
+    heap: AtomicU64,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -526,6 +534,7 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             shown: AtomicBool::new(false),
+            making: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -533,9 +542,62 @@ impl Hosted {
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
+            heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
+    }
+
+    /// womm tex (`LARP_TEX_COMPACT`; vodka 0.7.2's `moved`, LarpCity
+    /// PR #5691): a copy of this one in `texture` (placed in a fuller heap
+    /// by `crate::texheap::relocate`, in the copy-destination state): the
+    /// same description, title description, kind and resting state, made
+    /// already (with this one's bytes, so the counts stay even), never
+    /// drained, sent or shown. `crate::mips` copies every subresource into
+    /// it and shows it in this one's place.
+    pub(crate) fn moved(&self, texture: ID3D12Resource) -> Arc<Hosted> {
+        let bytes = self.bytes().unwrap_or(0);
+        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        Arc::new(Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            shown: AtomicBool::new(false),
+            making: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: self.rest,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
+            heap: AtomicU64::new(heap),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        })
+    }
+
+    /// womm tex: the heap of the layer's pools its texture lies in
+    /// (noted with `LARP_TEX_COMPACT` on); 0: none.
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap.load(Relaxed)
+    }
+
+    /// womm tex (vodka 0.7.2's `settled`): its first drain's copy is
+    /// behind every list, and no copy into it is queued: what is in it now
+    /// is on the card for a copy out of it.
+    pub(crate) fn settled(&self) -> bool {
+        self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -590,8 +652,13 @@ impl Hosted {
         if matches!(by, Maker::Slot) {
             self.shown.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        self.made
+        // womm tex: an ask that may wait for a mip-ahead thread's making.
+        let waiting = (self.made.get().is_none() && self.making.load(Relaxed)).then(std::time::Instant::now);
+        let mut mine = false;
+        let made = self
+            .made
             .get_or_init(|| {
+                mine = true;
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
@@ -601,7 +668,7 @@ impl Hosted {
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    (made, crate::texheap::cached_size(&host.device, &made))
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -623,10 +690,29 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                // womm tex: for the heaps' compaction (`crate::texcompact`).
+                if crate::texcompact::on() {
+                    self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
+                }
                 Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+            });
+        if let Some(at) = waiting
+            && !mine
+        {
+            crate::texedge::waited(by as usize, at.elapsed());
+        }
+        made.as_ref().map(|(texture, _)| texture)
+    }
+
+    /// womm: claims the making for a mip-ahead thread; false if another
+    /// one has it.
+    pub(crate) fn claim_making(&self) -> bool {
+        !self.making.swap(true, Relaxed)
+    }
+
+    /// womm tex: a mip-ahead thread starts (`true`) or ends its making.
+    pub(crate) fn set_making(&self, on: bool) {
+        self.making.store(on, Relaxed);
     }
 
     /// The texture if it was made.

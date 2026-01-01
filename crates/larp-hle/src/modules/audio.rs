@@ -721,6 +721,15 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// womm: title writes to a context word that landed inside one of our
+/// field updates and were kept (`LARP_XMA_ATOMIC=1`); since the last 30-s line.
+static XMA_CAS_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+fn xma_atomic() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_XMA_ATOMIC").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// A context's words in title memory.
 #[derive(Clone, Copy)]
 struct Context(*mut u32);
@@ -743,6 +752,28 @@ impl Context {
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
+        if xma_atomic() {
+            // womm (`LARP_XMA_ATOMIC=1`, vodka 0.7.3 #416): the title writes
+            // other fields of the same word without our ring lock; a plain
+            // read-modify-write would undo a title write landing between the
+            // two (an input-valid bit, a packet count). Each retry is one such
+            // write that was kept.
+            // SAFETY: an aligned u32 inside the context array, live for the run.
+            let atomic = unsafe { &*self.0.add(word).cast::<std::sync::atomic::AtomicU32>() };
+            let mut now = atomic.load(Ordering::Acquire);
+            loop {
+                let next = (now & !mask) | ((value << shift) & mask);
+                match atomic.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(seen) => {
+                        if seen != now {
+                            XMA_CAS_RETRIES.fetch_add(1, Ordering::Relaxed);
+                        }
+                        now = seen;
+                    }
+                }
+            }
+        }
         self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
     }
 
@@ -917,6 +948,19 @@ impl Xma {
         // decoder never holds it over decoding or copying output samples.
         let mut taken = lock(&self.slots[index as usize].ring);
         let size = context.field(0, 22, 5).max(1);
+        if blocks > 0 {
+            // womm: was the ring full when the title read it?
+            R9F_READS.fetch_add(1, Ordering::Relaxed);
+            let input_out = context.field(2, 26, 5) == INPUT_INVALID || context.field(0, 20, 2) == 0;
+            if context.field(1, 31, 1) == 1 && !input_out {
+                R9F_SHORT.fetch_add(1, Ordering::Relaxed);
+                let there = (context.field(0, 27, 5) % size + size - context.field(9, 0, 5) % size) % size;
+                if blocks % size >= there {
+                    R9F_DRAINED.fetch_add(1, Ordering::Relaxed);
+                }
+                r9f_event(index, blocks, there, size);
+            }
+        }
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -927,7 +971,34 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
+        if blocks > 0 && xma_ahead() != 0 {
+            self.refill_at_read(index, context);
+        }
         wake_decoder();
+    }
+
+    /// womm (`LARP_XMA_AHEAD`): on the title's read command, copy what
+    /// the decoder already decoded ahead into the ring's freed blocks, so the
+    /// ring is full again without waiting for the decoder thread. Never
+    /// waits: if the decoder holds the voice, it is at work on it anyway.
+    fn refill_at_read(&self, index: u32, context: Context) {
+        let slot = &self.slots[index as usize];
+        if slot.state.load(Ordering::Acquire) != SLOT_ACTIVE {
+            return;
+        }
+        let Ok(mut voice) = slot.voice.try_lock() else {
+            return;
+        };
+        let Some(voice) = &mut *voice else {
+            return;
+        };
+        let mut copied = 0;
+        while copied < 32 && emit(context, voice, &slot.ring) {
+            copied += 1;
+        }
+        if copied > 0 {
+            R9F_INLINE.fetch_add(copied, Ordering::Relaxed);
+        }
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
@@ -988,7 +1059,20 @@ impl Xma {
 fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let mut decoding = DecoderContext::new(context, ring);
     let size = decoding.field(0, 22, 5);
-    if size == 0 || decoding.field(1, 31, 1) == 0 {
+    if size == 0 {
+        return false;
+    }
+    if decoding.field(1, 31, 1) == 0 {
+        // womm (`LARP_XMA_AHEAD`): the ring is full; decode on into the
+        // voice's own buffer for the title's read command to copy from.
+        let want = ahead_samples(size);
+        if want > 0 && !voice.ended {
+            for _ in 0..8 {
+                if voice.pcm.len() >= want || !decode(&mut decoding, voice) {
+                    break;
+                }
+            }
+        }
         return false;
     }
     // Preserve complete-block publication and the bounded empty-step guard
@@ -998,6 +1082,32 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
             break;
         }
     }
+    copy_block(&decoding, size, context, voice, ring)
+}
+
+/// womm: publish one block of what `voice` holds decoded already, if the
+/// ring has room and there is a whole block (or the input's tail); never
+/// decodes. The title's read command calls it (`refill_at_read`).
+fn emit(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+    if voice.pcm.len() < SAMPLES_PER_BLOCK && !(voice.ended && !voice.pcm.is_empty()) {
+        return false;
+    }
+    let decoding = DecoderContext::new(context, ring);
+    let size = decoding.field(0, 22, 5);
+    if size == 0 || decoding.field(1, 31, 1) == 0 {
+        return false;
+    }
+    copy_block(&decoding, size, context, voice, ring)
+}
+
+/// Copies one block from `voice.pcm` to the ring's write block and publishes it.
+fn copy_block(
+    decoding: &DecoderContext<'_>,
+    size: u32,
+    context: Context,
+    voice: &mut Voice,
+    ring: &Mutex<Taken>,
+) -> bool {
     if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
         return false;
     }
@@ -1229,6 +1339,333 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+// womm: release-build counters for the XMA rings, summed over 30 s and
+// logged at info only when something went wrong (`womm audio:` lines).
+//
+// A ring is "short" when the title reads it while it is not full (the
+// writable bit is set) and its input has not run out: the decoder fills a
+// ring until it is full, so a ring not full at the next read means the
+// decoder did not get to it in a whole mixer period. "Drained" ones the
+// title emptied (took every block there was), where it most likely wanted
+// more. The wake delay is from the first wake request (`wake_decoder`) to
+// the start of the decoder's next pass.
+static R9F_READS: AtomicU64 = AtomicU64::new(0);
+static R9F_SHORT: AtomicU64 = AtomicU64::new(0);
+static R9F_DRAINED: AtomicU64 = AtomicU64::new(0);
+/// Blocks copied into a ring by the title's own read command (`LARP_XMA_AHEAD`).
+static R9F_INLINE: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds after [`r9f_epoch`] + 1 of the oldest wake request not yet served; 0 = none.
+static R9F_WAKE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// womm (`LARP_XMA_EVENTS=1`): one line per short ring at the title's read, with the
+/// log's wall time, so a capture of the output can be lined up with them (at most 400 a 30 s).
+fn r9f_event(index: u32, blocks: u32, there: u32, size: u32) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_XMA_EVENTS").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    static WINDOW: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let w = r9f_now_ns() / 30_000_000_000;
+    if WINDOW.swap(w, Ordering::Relaxed) != w {
+        COUNT.store(0, Ordering::Relaxed);
+    }
+    if COUNT.fetch_add(1, Ordering::Relaxed) < 400 {
+        tracing::info!("womm audio event: ring short at read voice={index} read={blocks} there={there} size={size} tick={}", tick_ms());
+    }
+}
+
+fn r9f_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn r9f_now_ns() -> u64 {
+    r9f_epoch().elapsed().as_nanos() as u64 + 1
+}
+
+/// womm (`LARP_AUDIO_TRACE=1`, runtime only): an audio timeline for the
+/// stutter hunt. Every line carries `tick=` in milliseconds of the clock
+/// Wine stamps its own debug lines with (`WINEDEBUG=+timestamp`), so the
+/// sound driver's underflows and timeline resets, our decoder and the
+/// title's audio threads line up on one axis; a 30 s summary line ties
+/// the tick to the log's wall time. Lines are capped at 600 a 30 s.
+fn audio_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_AUDIO_TRACE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                gap_ms = trace_gap_ms(),
+                wake_ms = trace_wake_ms(),
+                tick = tick_ms(),
+                "audio-trace: on (LARP_AUDIO_TRACE_GAP_MS, LARP_AUDIO_TRACE_WAKE_MS)"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_AUDIO_TRACE_GAP_MS`: a title thread's pause between two
+/// coprocessor commands that gets a line of its own (default 20).
+fn trace_gap_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_AUDIO_TRACE_GAP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+    })
+}
+
+/// `LARP_AUDIO_TRACE_WAKE_MS`: a decoder wake delay that gets a line of its own (default 4).
+fn trace_wake_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_AUDIO_TRACE_WAKE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4)
+    })
+}
+
+/// Wine's debug clock (`NtGetTickCount`), in ms.
+fn tick_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+fn thread_id() -> u32 {
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments.
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// One more trace line allowed in this 30 s?
+fn trace_line_ok() -> bool {
+    static WINDOW: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let w = r9f_now_ns() / 30_000_000_000;
+    if WINDOW.swap(w, Ordering::Relaxed) != w {
+        COUNT.store(0, Ordering::Relaxed);
+    }
+    COUNT.fetch_add(1, Ordering::Relaxed) < 600
+}
+
+/// Per title thread that sends coprocessor commands: how often, and its
+/// pauses between two (the title's mixer runs on one of them; a pause
+/// there is a mixer period it was late for).
+#[derive(Default)]
+struct Sender {
+    submits: u64,
+    reads: u64,
+    worst_gap_us: u64,
+    over_10: u64,
+    over_20: u64,
+    over_40: u64,
+    last: Option<Instant>,
+}
+
+static SENDERS: Mutex<BTreeMap<u32, Sender>> = Mutex::new(BTreeMap::new());
+
+fn trace_submit(command: u32) {
+    if !audio_trace() {
+        return;
+    }
+    let now = Instant::now();
+    let tid = thread_id();
+    let gap = {
+        let mut senders = lock(&SENDERS);
+        let sender = senders.entry(tid).or_default();
+        sender.submits += 1;
+        if command == ADVANCE_XMA_READ {
+            sender.reads += 1;
+        }
+        let gap = sender.last.replace(now).map(|last| now.duration_since(last));
+        if let Some(gap) = gap {
+            let us = gap.as_micros() as u64;
+            sender.worst_gap_us = sender.worst_gap_us.max(us);
+            sender.over_10 += u64::from(us >= 10_000);
+            sender.over_20 += u64::from(us >= 20_000);
+            sender.over_40 += u64::from(us >= 40_000);
+        }
+        gap
+    };
+    if let Some(gap) = gap
+        && gap.as_millis() as u64 >= trace_gap_ms()
+        && trace_line_ok()
+    {
+        tracing::info!(
+            "audio-trace: title thread {tid} paused {:.1} ms before command {command} tick={}",
+            gap.as_secs_f64() * 1000.0,
+            tick_ms()
+        );
+    }
+}
+
+/// The 30 s summary: per title thread, and the tick at the log's wall time.
+fn trace_summary() {
+    if !audio_trace() {
+        return;
+    }
+    let senders = std::mem::take(&mut *lock(&SENDERS));
+    let mut text = String::new();
+    for (tid, s) in &senders {
+        if s.submits < 30 {
+            continue;
+        }
+        text.push_str(&format!(
+            " [thread {tid}: {} commands, {} reads, worst pause {:.1} ms, >=10 ms {}, >=20 ms {}, >=40 ms {}]",
+            s.submits,
+            s.reads,
+            s.worst_gap_us as f64 / 1000.0,
+            s.over_10,
+            s.over_20,
+            s.over_40
+        ));
+    }
+    // Keep each thread's last time so the first pause of the next window counts.
+    {
+        let mut now = lock(&SENDERS);
+        for (tid, s) in senders {
+            now.entry(tid).or_default().last = s.last;
+        }
+    }
+    tracing::info!(
+        "audio-trace: 30 s tick={}{text} [context field updates that met a title write: {} (LARP_XMA_ATOMIC {})]",
+        tick_ms(),
+        XMA_CAS_RETRIES.swap(0, Ordering::Relaxed),
+        xma_atomic()
+    );
+}
+
+/// The decoder thread's 30-s window.
+struct R9fWindow {
+    since: Instant,
+    worst_wake_ns: u64,
+    worst_pass_ns: u64,
+    passes: u64,
+}
+
+impl R9fWindow {
+    const SECS: u64 = 30;
+
+    fn new() -> Self {
+        Self { since: Instant::now(), worst_wake_ns: 0, worst_pass_ns: 0, passes: 0 }
+    }
+
+    /// At the top of a pass: the delay of the wake request it serves.
+    fn pass_starts(&mut self) {
+        let at = R9F_WAKE_AT.swap(0, Ordering::AcqRel);
+        if at != 0 {
+            let late = r9f_now_ns().saturating_sub(at);
+            self.worst_wake_ns = self.worst_wake_ns.max(late);
+            if audio_trace() && late >= trace_wake_ms() * 1_000_000 && trace_line_ok() {
+                tracing::info!(
+                    "audio-trace: decoder woke {:.1} ms late tick={}",
+                    late as f64 / 1e6,
+                    tick_ms()
+                );
+            }
+        }
+    }
+
+    fn pass_ends(&mut self, took: std::time::Duration) {
+        self.passes += 1;
+        self.worst_pass_ns = self.worst_pass_ns.max(took.as_nanos() as u64);
+        if self.since.elapsed().as_secs() < Self::SECS {
+            return;
+        }
+        trace_summary();
+        let reads = R9F_READS.swap(0, Ordering::Relaxed);
+        let short = R9F_SHORT.swap(0, Ordering::Relaxed);
+        let drained = R9F_DRAINED.swap(0, Ordering::Relaxed);
+        let inline = R9F_INLINE.swap(0, Ordering::Relaxed);
+        let wake_ms = self.worst_wake_ns as f64 / 1e6;
+        let pass_ms = self.worst_pass_ns as f64 / 1e6;
+        if short > 0 || drained > 0 || wake_ms >= 5.0 || audio_trace() {
+            tracing::info!(
+                "womm audio: rings short {short} times in 30 s ({drained} drained, {reads} reads), worst wake delay \
+                 {wake_ms:.1} ms, worst pass {pass_ms:.1} ms, {} passes, {inline} blocks refilled at read \
+                 (LARP_XMA_AHEAD {}, park {} us, priority {})",
+                self.passes,
+                xma_ahead(),
+                xma_park_us(),
+                xma_priority(),
+            );
+        }
+        *self = Self::new();
+    }
+}
+
+/// `LARP_XMA_AHEAD` (womm, runtime only): how far the decoder decodes
+/// past a full ring into its own buffer, so the title's read command can
+/// refill the ring at once, on its own thread, from what is decoded
+/// already, instead of waiting for the decoder thread to be scheduled
+/// (which under Wine on 8 busy cores can take longer than a mixer period:
+/// Wine maps priorities above normal to niceness 0, so `LARP_XMA_PRIORITY`
+/// cannot help). Unset or `0`: off (as before). `1`/`on`: one ring's
+/// worth per voice (the context's own ring size). `2`-`32`: that many
+/// 256-byte blocks.
+fn xma_ahead() -> u32 {
+    static AHEAD: OnceLock<u32> = OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        let raw = std::env::var("LARP_XMA_AHEAD").ok();
+        let ahead = match raw.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "0" | "off" | "false" | "no") => 0,
+            Some("1" | "on" | "true" | "yes" | "ring") => 1,
+            Some(v) => v.parse::<u32>().map_or(1, |n| n.clamp(2, 32)),
+        };
+        tracing::info!(ahead, "womm: XMA decode-ahead and refill at read (LARP_XMA_AHEAD; 0 off, 1 one ring, N blocks)");
+        ahead
+    })
+}
+
+/// Samples (interleaved i16) to keep decoded past a full ring of `size` blocks.
+fn ahead_samples(size: u32) -> usize {
+    match xma_ahead() {
+        0 => 0,
+        1 => size as usize * SAMPLES_PER_BLOCK,
+        n => n as usize * SAMPLES_PER_BLOCK,
+    }
+}
+
+/// `LARP_XMA_PARK_US` (womm, runtime only): the decoder's longest sleep
+/// between passes when nobody wakes it; unset: 2000 (as before).
+fn xma_park_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("LARP_XMA_PARK_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(2000, |us| us.clamp(250, 20_000))
+    })
+}
+
+/// `LARP_XMA_PRIORITY`: `-2..2`, or `15`/`rt`/`time-critical` for
+/// THREAD_PRIORITY_TIME_CRITICAL (womm); not given: 1. Under
+/// Wine/Proton without RLIMIT_NICE every level above normal maps to
+/// niceness 0, so only levels below normal change anything there.
+fn xma_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| parse_xma_priority(std::env::var("LARP_XMA_PRIORITY").ok().as_deref()))
+}
+
+fn parse_xma_priority(raw: Option<&str>) -> i32 {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("rt" | "15" | "time-critical" | "time_critical") => 15,
+        Some(v) => v.parse::<i32>().map_or(1, |p| p.clamp(-2, 2)),
+        None => 1,
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1244,11 +1681,15 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+        let priority = xma_priority();
+        let park = std::time::Duration::from_micros(xma_park_us());
+        let _ = r9f_epoch();
+        tracing::info!(
+            priority,
+            park_us = park.as_micros() as u64,
+            ahead = xma_ahead(),
+            "XMA decoder: thread (LARP_XMA_PRIORITY, LARP_XMA_PARK_US, LARP_XMA_AHEAD)"
+        );
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
@@ -1259,18 +1700,22 @@ fn wake_decoder() {
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
                 let mut busy = Vec::new();
+                let mut window = R9fWindow::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
+                    window.pass_starts();
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());
+                    let start = Instant::now();
                     xma().pump(&mut busy);
+                    window.pass_ends(start.elapsed());
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
                     }
                     PARKED.store(true, Ordering::SeqCst);
                     if !DIRTY.load(Ordering::SeqCst) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        std::thread::park_timeout(park);
                     }
                     PARKED.store(false, Ordering::Release);
                 }
@@ -1278,6 +1723,7 @@ fn wake_decoder() {
     }) else {
         return;
     };
+    let _ = R9F_WAKE_AT.compare_exchange(0, r9f_now_ns(), Ordering::AcqRel, Ordering::Relaxed);
     DIRTY.store(true, Ordering::SeqCst);
     if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
         thread.unpark();
@@ -1480,6 +1926,7 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    trace_submit(command);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     if command < 64 {
         let bit = 1u64 << command;
@@ -2592,6 +3039,16 @@ mod tests {
     /// A decoder thread that does not start leaves no decoder to wake. It
     /// used to be replaced by the calling thread, which never decodes, so
     /// every XMA voice stayed silent and nothing said why.
+    #[test]
+    fn xma_priority_takes_time_critical_words() {
+        assert_eq!(parse_xma_priority(None), 1);
+        assert_eq!(parse_xma_priority(Some("2")), 2);
+        assert_eq!(parse_xma_priority(Some("9")), 2);
+        assert_eq!(parse_xma_priority(Some("rt")), 15);
+        assert_eq!(parse_xma_priority(Some(" 15 ")), 15);
+        assert_eq!(parse_xma_priority(Some("junk")), 1);
+    }
+
     #[test]
     fn a_decoder_thread_that_does_not_start_is_not_the_caller() {
         let failed: std::io::Result<std::thread::JoinHandle<()>> =

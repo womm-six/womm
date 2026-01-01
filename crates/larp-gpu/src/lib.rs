@@ -16,11 +16,14 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod askwhy;
+mod texedge;
+mod texcompact;
 mod texheap;
 mod barriers;
 mod r5stat;
@@ -111,6 +114,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 mod uploadwait;
+mod vramcut;
 pub mod reflex;
 pub mod regions;
 mod residency;

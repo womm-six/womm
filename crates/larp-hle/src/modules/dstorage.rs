@@ -660,13 +660,18 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // womm (`LARP_DSTORAGE_PRIORITY=normal`, vodka 0.7.2 / #1276): leave storage workers at
+    // normal priority. Under Proton BELOW_NORMAL is nice 3, so streaming reads lose to the
+    // recording threads (nice 0) whenever the CPU is busy.
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if !std::env::var("LARP_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "normal") {
+        // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {

@@ -108,6 +108,24 @@ pub(super) fn note_guarded(index: V) {
     GUARDED.set(Some(index));
 }
 
+/// LOCAL (womm helper): heap handles [`Shader::finish`] marked non-uniform for
+/// `LARP_HELPER_NONUNIFORM` in this process ([`helper_marks`]).
+static HELPER_MARKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// LOCAL (womm helper): how many heap handles `LARP_HELPER_NONUNIFORM` marked so far.
+pub fn helper_marks() -> usize {
+    HELPER_MARKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// LOCAL (womm helper): whether a heap handle whose index depends on a helper lane's own
+/// value in a pixel program's waterfall loop (`Lower::helper_reads_own`) is marked
+/// non-uniform. On unless `LARP_HELPER_NONUNIFORM=0`. Part of the translation
+/// ([`crate::SWITCHES`]). Off: the translation is byte for byte as before.
+pub fn helper_nonuniform() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::r5_switch("LARP_HELPER_NONUNIFORM"))
+}
+
 /// LOCAL (uaf9): whether every handle made from a view heap index that is no constant is
 /// marked non-uniform: under Wine unless `LARP_PICK_NONUNIFORM=0`, elsewhere only with `=1`.
 /// An index the translation takes as the same in every lane is not always (a register the
@@ -467,6 +485,11 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// LOCAL (womm helper): the selects where a helper lane keeps its own value of a
+    /// waterfall loop's first-lane read (`Lower::helper_reads_own`); a heap handle whose
+    /// index depends on one is marked non-uniform in [`Shader::finish`]
+    /// (`LARP_HELPER_NONUNIFORM`).
+    pub helper_own: Vec<V>,
 }
 
 impl Shader {
@@ -560,6 +583,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            helper_own: Vec::new(),
         }
     }
 
@@ -1037,6 +1061,12 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // LOCAL (womm helper): before the clean-up, which may fold the values between.
+        if !self.helper_own.is_empty() {
+            let seeds = std::mem::take(&mut self.helper_own);
+            let n = self.m.mark_nonuniform_from(&seeds);
+            HELPER_MARKS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1550,6 +1580,35 @@ mod tests {
     /// pixel-shader heap indices with `WAVE_OPS` when enabled, while leaving
     /// disabled, non-pixel, non-uniform, constant, and lane-paired calls alone.
     /// Does not touch process-global `HOST_IS_AMD` or environment variables.
+    /// LOCAL (womm helper): `Module::mark_nonuniform_from` marks a heap handle whose
+    /// index depends on a helper lane's own value, and leaves alone one whose index is only
+    /// the first lane's value or passed through a wave-uniform read.
+    #[test]
+    fn helper_own_index_marked_nonuniform() {
+        let mut ps = Shader::new(true);
+        let c = ps.entry;
+        let zero = ps.m.i32(0);
+        let own = ps.op(c, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        let first = ps.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, ps.t.i32, 118, &[own]);
+        let helper = ps.op(c, "isHelperLane.i1", Attr::ReadOnly, ps.t.i1, 221, &[]);
+        let r = ps.m.select(c, helper, own, first);
+        let five = ps.m.i32(5);
+        let idx = ps.m.bin(c, Bin::LShr, r, five);
+        // tainted: view and sampler handles
+        ps.heap_handle_with_first_lane(c, idx, false, false, (2, 1033), false);
+        ps.heap_handle_with_first_lane(c, idx, true, false, (14, 0), false);
+        // already marked: stays as it is
+        ps.heap_handle_with_first_lane(c, idx, false, true, (2, 1033), false);
+        // the first lane's value only, and a wave-uniform read of `r`: not marked
+        let f5 = ps.m.bin(c, Bin::LShr, first, five);
+        ps.heap_handle_with_first_lane(c, f5, false, false, (2, 1033), false);
+        let again = ps.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, ps.t.i32, 118, &[r]);
+        ps.heap_handle_with_first_lane(c, again, false, false, (2, 1033), false);
+        assert_eq!(ps.m.mark_nonuniform_from(&[r]), 2);
+        assert_eq!(ps.m.mark_nonuniform_from(&[r]), 0);
+        assert_eq!(ps.m.mark_nonuniform_from(&[]), 0);
+    }
+
     #[test]
     fn heap_handle_first_lane_pixel_only() {
         // 1. Enabled + pixel + dynamic + uniform -> sets WAVE_OPS.

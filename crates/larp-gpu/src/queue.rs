@@ -316,8 +316,15 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        if crate::host::sendprep::on() {
+            // womm (port of upstream #3326 e1a64d2c, `LARP_SEND_AS_PREPARED=1`): a large
+            // submission goes in closed groups, the card starting on the first while the
+            // next is prepared (`crate::host::sendprep`).
+            crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+        } else {
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -377,6 +384,150 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     }
     held.push(what());
     true
+}
+
+/// womm `LARP_SUBMIT_AHEAD` (`crate::submitahead`): a title submission
+/// queued for `larp-submit-ahead`. Ported from larpcity #5706 via vodka 0.7.2
+/// (its `Ahead`), with the recordings of deferred lists added.
+pub(crate) enum Ahead {
+    /// Lists not written down (deferred lists off): their host sides,
+    /// detached on the title's thread as vodka does (the title may reset
+    /// the lists once its call returns), the lists before the first cut
+    /// list and the parts from it on.
+    Taken {
+        queue: usize,
+        to: usize,
+        head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+        tail: crate::list::Parts,
+        lists: usize,
+    },
+    /// Lists written down (`crate::list::thin`): their recordings, closed
+    /// and marked submitted on the title's thread; translated already
+    /// (`LARP_SUBMIT_AHEAD=1`) or waited for on the worker (`=2`). The
+    /// `Arc`s keep the lists of ours until the worker has run the usual
+    /// submission ([`submit_cut`]) on them.
+    Recorded {
+        queue: usize,
+        recordings: Vec<std::sync::Arc<crate::list::thin::Recording>>,
+        lists: usize,
+    },
+}
+
+// SAFETY: the detached host sides and the recordings' lists of ours are
+// touched by no one else until the worker runs them; the queue stays live
+// until its last `release`, which drains `crate::submitahead` first.
+unsafe impl Send for Ahead {}
+
+impl Ahead {
+    /// As vodka: the host sides of `lists` (title lists, or lists of ours
+    /// translated already), detached now.
+    fn take(this: This, lists: &[This]) -> Ahead {
+        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        Ahead::Taken {
+            queue: this as usize,
+            to: crate::queues::for_kind(queue(this).kind),
+            head,
+            tail,
+            lists: lists.len(),
+        }
+    }
+
+    pub(crate) fn lists(&self) -> usize {
+        match self {
+            Ahead::Taken { lists, .. } | Ahead::Recorded { lists, .. } => *lists,
+        }
+    }
+
+    /// On `larp-submit-ahead`, in the title's call order.
+    pub(crate) fn run(self) {
+        match self {
+            Ahead::Recorded { queue: q, recordings, .. } => {
+                let this = q as This;
+                let (lists, waited) = crate::list::thin::finish_submitted(&recordings);
+                crate::submitahead::translation_waited(waited);
+                #[cfg(feature = "diagnostics")]
+                crate::passes::submitted(q, queue(this).kind, lists.iter().flat_map(|&l| crate::list::host_parts(l)));
+                // As the title's thread does without the switch: the lists
+                // of ours are detached (or sent in groups,
+                // `LARP_SEND_AS_PREPARED`) and the upscaler's note taken.
+                submit_cut(this, &lists);
+                // Only now may the lists of ours go back to the pool.
+                drop(recordings);
+            }
+            Ahead::Taken { queue: q, to, head, tail, .. } => {
+                let this = q as This;
+                let Some(host) = crate::host::host() else {
+                    return;
+                };
+                // What the queue holds now, at the call's turn, decides
+                // whether the head runs at once or goes behind it.
+                let (now, behind) =
+                    if lock(&queue(this).held).is_empty() { (head, Vec::new()) } else { (Vec::new(), head) };
+                for (taken, order) in now {
+                    host.execute_late(taken, order, to, [0; 2]);
+                }
+                let mut pushed = false;
+                {
+                    let mut held = lock(&queue(this).held);
+                    for (taken, order) in behind {
+                        held.push(Held::Run(taken, order, [0; 2]));
+                        pushed = true;
+                    }
+                    for (waits, taken, order) in tail {
+                        held.extend(waits.into_iter().map(Held::Value));
+                        held.push(Held::Run(taken, order, [0; 2]));
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    let mut waiting = lock(&WAITING);
+                    if !waiting.contains(&q) {
+                        waiting.push(q);
+                    }
+                }
+                release_held(false, Releaser::Queue);
+            }
+        }
+    }
+}
+
+/// `LARP_SUBMIT_AHEAD`: queues the title's submission of `lists` to queue
+/// `this` for `larp-submit-ahead`; what touches the title's lists is done
+/// here first.
+fn submit_ahead(this: This, lists: &[This], began: std::time::Instant) {
+    let ahead = if crate::list::thin_on() {
+        match crate::list::thin::take_submitted(lists) {
+            Some(recordings) => {
+                if !crate::submitahead::moves_wait() {
+                    // `=1`: the wait for translation stays here, as vodka's.
+                    let _ = crate::list::thin::finish_submitted(&recordings);
+                }
+                Ahead::Recorded { queue: this as usize, recordings, lists: lists.len() }
+            }
+            None => {
+                // A list not written down among them: all waited for and
+                // detached here, as vodka.
+                let made = crate::list::thin_submitted(lists);
+                ahead_taken(this, &made)
+            }
+        }
+    } else {
+        ahead_taken(this, lists)
+    };
+    crate::submitahead::push_lists(ahead, began);
+}
+
+/// [`Ahead::take`] on the title's thread with what goes with it there.
+fn ahead_taken(this: This, lists: &[This]) -> Ahead {
+    #[cfg(feature = "diagnostics")]
+    crate::passes::submitted(this as usize, queue(this).kind, lists.iter().flat_map(|&l| crate::list::host_parts(l)));
+    let ahead = Ahead::take(this, lists);
+    // The upscaler's note is keyed by these lists: taken before the title
+    // may reset them.
+    crate::dlssfg::submitted(lists);
+    ahead
 }
 
 fn drain_held(all: bool) {
@@ -743,6 +894,9 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        // womm: what `larp-submit-ahead` was given for this queue runs
+        // before it is freed.
+        crate::submitahead::drain(crate::submitahead::Drain::Release);
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -764,9 +918,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    // womm: the title's time in this call, switch on or off.
+    let ecl = crate::submitahead::EclTimer::start();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !this.is_null() && crate::submitahead::on() {
+            larp_tracy::title_thread_name("title: submits");
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            submit_ahead(this, lists, ecl.began());
+            return;
+        }
+        // A null queue's submission runs here, behind what was queued.
+        crate::submitahead::drain(crate::submitahead::Drain::Other);
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
@@ -886,7 +1050,14 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
-    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
+    let forward = crate::pix::forward_enabled();
+    // womm: behind the submissions `larp-submit-ahead` still has.
+    if forward && !this.is_null() && crate::submitahead::busy() {
+        let queue = this as usize;
+        crate::submitahead::push_call(move || apply_pix_marker_with(queue as This, marker, true, emit_pix_op));
+        return;
+    }
+    apply_pix_marker_with(this, marker, forward, emit_pix_op);
 }
 
 fn apply_pix_marker_with(
@@ -968,6 +1139,18 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    // womm: behind the submissions `larp-submit-ahead` still has.
+    if crate::submitahead::busy() {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || {
+            let _ = signal_now(queue as This, fence.as_this(), value);
+        });
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -993,6 +1176,17 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    // womm: behind the submissions `larp-submit-ahead` still has.
+    if !this.is_null() && crate::submitahead::busy() {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
+        return S_OK;
+    }
+    wait_now(this, fence, value);
+    S_OK
+}
+
+fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1035,7 +1229,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
     }
     let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1186,6 +1379,10 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // womm: every submission queued for `larp-submit-ahead` is sent (and
+    // its lists translated, `=2`) before anything below: the forced pass,
+    // frame generation's inputs, the picture.
+    crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1339,9 +1536,13 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
+    // womm submit-ahead: what `larp-submit-ahead` still has is sent before the settle.
+    crate::submitahead::drain(crate::submitahead::Drain::Suspend);
     // womm mip-nowait: no mip texture being made by a thread of ours
     // (`crate::mipsahead`) while the title goes on to its suspend.
     crate::mipsahead::quiesce();
+    // womm tex: nor a texture being moved (`crate::texcompact`).
+    crate::texcompact::quiesce();
     crate::host::settle_for_suspend();
     S_OK
 }
@@ -1350,6 +1551,7 @@ extern "system" fn suspend(_: This) -> HRESULT {
 /// the queue takes work again at once (the mip-ahead threads go on).
 extern "system" fn resume(_: This) -> HRESULT {
     crate::mipsahead::resume();
+    crate::texcompact::resume();
     S_OK
 }
 

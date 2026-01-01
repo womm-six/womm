@@ -159,4 +159,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_HOIST",
     // LOCAL (womm): legacy multiplies of finite factors as fma(a, b, +0).
     "LARP_LEGACY_FMA",
+    // LOCAL (womm helper): heap handles indexed by a helper lane's own waterfall value
+    // marked non-uniform.
+    "LARP_HELPER_NONUNIFORM",
 ];

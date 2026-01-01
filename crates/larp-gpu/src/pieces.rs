@@ -253,6 +253,10 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// womm vram-cut (`LARP_GEOMETRY_GIVE_BACK`): when a large buffer's
+    /// last units came back (`crate::host::now_ms`); `None` while a piece
+    /// or a resting release holds some.
+    empty_since: Option<u64>,
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -358,8 +362,19 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+                    if let Some(b) = self.buffers.get_mut(&slot)
+                        && let Some(free) = b.free.as_mut()
+                    {
                         give(free, first, n);
+                        let empty = large_free(free).1;
+                        if empty {
+                            crate::vramcut::emptied();
+                        }
+                        if empty && crate::vramcut::geometry_give_back() {
+                            let now = crate::host::now_ms();
+                            b.empty_since = Some(now);
+                            EMPTY_SINCE.fetch_min(now, Relaxed);
+                        }
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -385,6 +400,62 @@ impl State {
             }
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        dropped
+    }
+
+    /// womm vram-cut (`LARP_GEOMETRY_GIVE_BACK`): the large buffers
+    /// empty for [`crate::vramcut::plan::GIVE_BACK_AGE_MS`] go back, with the
+    /// use over the target, the lowest one kept
+    /// (`crate::vramcut::plan::give_back`). An empty large buffer holds no
+    /// piece and no resting release (its units are all free), and one whose
+    /// host copy only the slots' table holds goes as an own buffer's slots
+    /// do at [`State::settle`]: its slots free, the
+    /// host copy out of the slots, the views staged there re-staged, and
+    /// the buffer dropped by the caller outside `STATE`. Returns what to drop and
+    /// sets [`EMPTY_SINCE`] to the earliest empty buffer left.
+    fn give_back(&mut self, now: u64, over_target: bool) -> Vec<SettledDrop> {
+        // Only a buffer whose host copy nothing but the slots' table holds:
+        // no list not yet reset, no staged view, no number of title memory
+        // by address (`crate::memory`, whose directory would keep naming
+        // it for the slot's next buffer). A held one is looked at again.
+        let unheld = |slot: u32| {
+            let shadows = SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+            shadows.get(slot as usize).and_then(Option::as_ref).is_some_and(|s| Arc::strong_count(s) == 1)
+        };
+        let large: Vec<(u32, Option<u64>)> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.free.is_some())
+            .map(|(&slot, b)| {
+                let empty = b.empty_since.filter(|_| b.free.as_ref().is_some_and(|f| large_free(f).1));
+                (slot, empty.filter(|_| unheld(slot)))
+            })
+            .collect();
+        let mut dropped = Vec::new();
+        for slot in crate::vramcut::plan::give_back(&large, now, crate::vramcut::plan::GIVE_BACK_AGE_MS, over_target) {
+            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            // Again under the write lock: a bind may have taken the copy
+            // since (`answer` reads the table with no `STATE`).
+            if !shadows.get(slot as usize).and_then(Option::as_ref).is_some_and(|s| Arc::strong_count(s) == 1) {
+                continue;
+            }
+            let Some(b) = self.buffers.remove(&slot) else { continue };
+            {
+                for s in slot..slot + b.slots {
+                    self.taken[s as usize] = false;
+                    if let Some(e) = shadows.get_mut(s as usize) {
+                        *e = None;
+                    }
+                }
+            }
+            drop(shadows);
+            let start = slot_address(slot);
+            crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+            crate::vramcut::gave_back(u64::from(b.slots) * LARGE);
+            dropped.push(SettledDrop::Buffer(b));
+        }
+        let earliest = self.buffers.values().filter(|b| b.free.is_some()).filter_map(|b| b.empty_since).min();
+        EMPTY_SINCE.store(earliest.unwrap_or(u64::MAX), Relaxed);
         dropped
     }
 
@@ -456,7 +527,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_since: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -478,11 +549,15 @@ impl State {
         }
         let n = (len / UNIT) as u32;
         let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        if crate::vramcut::geometry_pack() {
+            found = self.pack(n);
+        } else {
+            for (&slot, b) in &mut self.buffers {
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
             }
         }
         let (slot, first) = match found {
@@ -495,6 +570,7 @@ impl State {
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        b.empty_since = None;
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
                 Some(span) => Some(span),
@@ -509,6 +585,38 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    /// womm geo-pack (`LARP_GEOMETRY_PACK`): `n` units from the fullest
+    /// large buffer that has a run of them, the empty ones last
+    /// (`crate::vramcut::plan::pack_order`): the emptiest buffer gets no new
+    /// piece while another has room, so it drains and can go back. In a
+    /// whole buffer the smallest run that fits (`plan::best_run`) keeps the
+    /// large runs for large pieces; in a reserved one the first run, which
+    /// keeps the pieces low and the mapped chunks few. Only free units are
+    /// taken, as with the first fit: units come back only at
+    /// [`State::settle`], once the submissions started before their
+    /// release have finished. None: no large buffer has the room.
+    fn pack(&mut self, n: u32) -> Option<(u32, u32)> {
+        let large: Vec<(u32, u64)> =
+            self.buffers.iter().filter_map(|(&slot, b)| Some((slot, large_free(b.free.as_ref()?).0))).collect();
+        for slot in crate::vramcut::plan::pack_order(&large, u64::from(UNITS)) {
+            let Some(b) = self.buffers.get_mut(&slot) else { continue };
+            let whole = b.sparse.is_none();
+            let Some(free) = b.free.as_mut() else { continue };
+            let first = if whole {
+                crate::vramcut::plan::best_run(free, n)
+            } else {
+                free.iter().find(|&(_, &len)| len >= n).map(|(&f, _)| f)
+            };
+            if let Some(first) = first
+                && take_at(free, first, n)
+            {
+                crate::vramcut::packed();
+                return Some((slot, first));
+            }
+        }
+        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -634,6 +742,17 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
+/// The first `n` units of the free run that starts at `first`; false (and
+/// nothing taken) when no such run has them.
+fn take_at(free: &mut BTreeMap<u32, u32>, first: u32, n: u32) -> bool {
+    let Some(&len) = free.get(&first).filter(|&&len| len >= n) else { return false };
+    free.remove(&first);
+    if len > n {
+        free.insert(first + n, len - n);
+    }
+    true
+}
+
 /// Units `[first, first + n)` free again, joined with their neighbours.
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
@@ -664,17 +783,23 @@ fn large_free(free: &BTreeMap<u32, u32>) -> (u64, bool) {
 /// the geometry pool is a high-water mark: these split its growth into
 /// pieces held and space free. `None` before the range is open. Takes the
 /// table's lock once: for a line, not a frame.
-pub(crate) fn large_fill() -> Option<[u64; 3]> {
+///
+/// womm geo-pack: also the bytes free in the emptiest large buffer that
+/// holds a piece (0: none holds one), how near the next one is to emptying.
+pub(crate) fn large_fill() -> Option<[u64; 4]> {
     let s = state();
     let s = s.as_ref()?;
-    let (mut count, mut free_units, mut empty) = (0u64, 0u64, 0u64);
+    let (mut count, mut free_units, mut empty, mut most) = (0u64, 0u64, 0u64, 0u64);
     for free in s.buffers.values().filter_map(|b| b.free.as_ref()) {
         let (units, whole) = large_free(free);
         count += 1;
         free_units += units;
         empty += u64::from(whole);
+        if !whole {
+            most = most.max(units);
+        }
     }
-    Some([count, free_units * UNIT, empty])
+    Some([count, free_units * UNIT, empty, most * UNIT])
 }
 
 #[cfg(test)]
@@ -692,6 +817,17 @@ mod large_fill_tests {
         let free = BTreeMap::from([(0, 10), (20, UNITS - 20)]);
         assert_eq!(large_free(&free), (u64::from(UNITS) - 10, false));
         assert_eq!(large_free(&BTreeMap::new()), (0, false));
+    }
+
+    #[test]
+    fn take_at_takes_only_from_a_run_that_has_the_units() {
+        let mut free = BTreeMap::from([(0, 4), (10, 8)]);
+        assert!(!super::take_at(&mut free, 0, 5));
+        assert!(!super::take_at(&mut free, 3, 1));
+        assert!(super::take_at(&mut free, 10, 3));
+        assert_eq!(free, BTreeMap::from([(0, 4), (13, 5)]));
+        assert!(super::take_at(&mut free, 0, 4));
+        assert_eq!(free, BTreeMap::from([(13, 5)]));
     }
 
     #[test]
@@ -908,6 +1044,7 @@ fn release_room(len: u64) {
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    give_back_aged();
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
@@ -928,6 +1065,39 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
         DRAINED.notify_all();
     }
     copies
+}
+
+/// womm vram-cut: the earliest time a large buffer emptied
+/// (`crate::host::now_ms`; `u64::MAX`: none known), and the next time
+/// [`give_back_aged`] may look, so that a submission with nothing aged
+/// takes no lock and looks at most once a second.
+static EMPTY_SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
+static GIVE_BACK_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// At every submission's [`take`]: the large buffers empty long enough go
+/// back while the use is over the target ([`State::give_back`]).
+fn give_back_aged() {
+    let since = EMPTY_SINCE.load(Relaxed);
+    if since == u64::MAX {
+        return;
+    }
+    let now = crate::host::now_ms();
+    if now.saturating_sub(since) < crate::vramcut::plan::GIVE_BACK_AGE_MS || now < GIVE_BACK_NEXT.load(Relaxed) {
+        return;
+    }
+    GIVE_BACK_NEXT.store(now + 1_000, Relaxed);
+    let over = crate::cardmem::over_target();
+    if !over {
+        return;
+    }
+    let dropped = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        s.give_back(now, over)
+    };
+    if !dropped.is_empty() {
+        crate::host::reap_now(0, dropped);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`

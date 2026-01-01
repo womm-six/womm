@@ -4842,6 +4842,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// womm: set once by `larp_d3d12ma_fast_refuse` before the allocator is made.
+volatile bool g_LarpFastRefuse = false;
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4875,8 +4878,15 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // womm (upstream larp #3700 8a462bc6, VulkanMemoryAllocator 59734bb / its issue #343):
+    // with `larp_d3d12ma_fast_refuse` on, both start at m_ListsCount, not 0 as released.
+    // FindFreeBlock leaves an index alone when no list of a larger size class holds a block, and
+    // from 0 the full search at the end then walked every free block of the heap, each of them too
+    // small for the request. Same block and offset for every request; a heap with no room says so
+    // at once. Off (LARP_D3D12MA_FAST_REFUSE unset) = as released.
+    const UINT32 larpFirstList = g_LarpFastRefuse ? m_ListsCount : 0;
+    UINT32 nextListIndex = larpFirstList;
+    UINT32 prevListIndex = larpFirstList;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -5846,9 +5856,15 @@ public:
     // larp: how many empty blocks stay. It deletes nothing: the empty blocks past it go in ReleaseAgedSpares.
     void SetSpareBlocks(size_t count);
     // larp: deletes the empty blocks past the spares that have been empty for minAgeMs or more, oldest first.
-    void ReleaseAgedSpares(UINT64 minAgeMs);
+    // How many it deleted.
+    size_t ReleaseAgedSpares(UINT64 minAgeMs);
     // larp: the empty blocks held now.
     size_t GetEmptyBlockCount();
+    // larp (womm tex, LARP_TEX_COMPACT): each block's heap and the bytes of its allocations, the
+    // first `cap` blocks; the count of blocks.
+    size_t GetBlockUsage(ID3D12Heap** heaps, UINT64* used, size_t cap);
+    // larp (womm tex): a number that moves at every allocation and free in the vector.
+    UINT64 GetRevision();
 
 private:
     // larp: the index of the empty block that has been empty the longest, SIZE_MAX if none.
@@ -5876,6 +5892,8 @@ private:
     CommitAllocationRequest so that Free does not scan the blocks. */
     size_t m_SpareBlocks;
     size_t m_EmptyBlockCount;
+    // larp (womm tex): moved by CommitAllocationRequest and Free, under m_Mutex.
+    UINT64 m_LarpRevision = 0;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -8733,6 +8751,7 @@ void BlockVector::Free(Allocation* hAllocation)
         ++m_EmptyBlockCount;
         pBlock->m_EmptySinceMs = GetTickCount64();
     }
+    ++m_LarpRevision;
 
     IncrementallySortBlocks();
 }
@@ -8875,13 +8894,13 @@ size_t BlockVector::FindOldestEmptyBlock() const
     return oldest;
 }
 
-void BlockVector::ReleaseAgedSpares(UINT64 minAgeMs)
+size_t BlockVector::ReleaseAgedSpares(UINT64 minAgeMs)
 {
     {
         MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
         if (m_EmptyBlockCount <= m_SpareBlocks)
         {
-            return;
+            return 0;
         }
     }
     Vector<NormalBlock*> released(m_hAllocator->GetAllocs());
@@ -8905,12 +8924,31 @@ void BlockVector::ReleaseAgedSpares(UINT64 minAgeMs)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), released[i]);
     }
+    return released.size();
 }
 
 size_t BlockVector::GetEmptyBlockCount()
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
     return m_EmptyBlockCount;
+}
+
+size_t BlockVector::GetBlockUsage(ID3D12Heap** heaps, UINT64* used, size_t cap)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size() && i < cap; ++i)
+    {
+        const NormalBlock* const block = m_Blocks[i];
+        heaps[i] = block->GetHeap();
+        used[i] = block->m_pMetadata->GetSize() - block->m_pMetadata->GetSumFreeSize();
+    }
+    return m_Blocks.size();
+}
+
+UINT64 BlockVector::GetRevision()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    return m_LarpRevision;
 }
 
 void BlockVector::Remove(NormalBlock* pBlock)
@@ -9112,6 +9150,7 @@ HRESULT BlockVector::CommitAllocationRequest(
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
         --m_EmptyBlockCount;
+    ++m_LarpRevision; // larp (womm tex)
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
@@ -10224,9 +10263,19 @@ void Pool::SetSpareBlocks(size_t Count)
     m_Pimpl->GetBlockVector()->SetSpareBlocks(Count);
 }
 
-void Pool::ReleaseAgedSpares(UINT64 MinAgeMs)
+size_t Pool::ReleaseAgedSpares(UINT64 MinAgeMs)
 {
-    m_Pimpl->GetBlockVector()->ReleaseAgedSpares(MinAgeMs);
+    return m_Pimpl->GetBlockVector()->ReleaseAgedSpares(MinAgeMs);
+}
+
+size_t Pool::GetBlockUsage(ID3D12Heap** pHeaps, UINT64* pUsed, size_t Cap)
+{
+    return m_Pimpl->GetBlockVector()->GetBlockUsage(pHeaps, pUsed, Cap);
+}
+
+UINT64 Pool::GetRevision()
+{
+    return m_Pimpl->GetBlockVector()->GetRevision();
 }
 
 size_t Pool::GetEmptyBlockCount()

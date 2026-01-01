@@ -564,10 +564,33 @@ fn threads() -> usize {
     cpus.saturating_sub(2).clamp(1, most)
 }
 
+/// womm (`LARP_LIST_NICE=1`, opt-in, runtime only): the list threads run
+/// below normal. Wine/Proton without RLIMIT_NICE maps every level above
+/// normal to niceness 0 and only lower levels to more (below normal: 3), so
+/// lowering these eight busy threads is the one way to let the XMA decoder
+/// (at niceness 0) win a core from them. May cost frame time.
+fn list_nice() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_opt_in(&ON, "LARP_LIST_NICE", "womm: list threads below normal")
+}
+
 fn start() {
     let n = threads();
+    let nice = list_nice();
     for i in 0..n {
         let worker = move || {
+            #[cfg(windows)]
+            if nice {
+                // SAFETY: this thread's own priority.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = nice;
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             loop {
@@ -624,6 +647,12 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
+    // womm `LARP_SUBMIT_AHEAD=2`: a call on a list submitted and not
+    // reset since: its list of ours may be being sent by
+    // `larp-submit-ahead`; what was queued runs first.
+    if front.submitted {
+        crate::submitahead::drain(crate::submitahead::Drain::Other);
+    }
     front.hand_over();
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
@@ -648,29 +677,120 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// translated to its end (lists not written down as they are).
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut out = Vec::with_capacity(lists.len());
-    for &l in lists {
+    let taken: Vec<Option<Arc<Recording>>> =
+        lists.iter().map(|&l| if is_front(l) { take_one(l) } else { None }).collect();
+    help(taken.iter().flatten());
+    for (&l, recording) in lists.iter().zip(taken) {
         if !is_front(l) {
             out.push(l);
             continue;
         }
-        let front = front(l);
-        front.close();
-        front.submitted = true;
-        let Some(recording) = front.recording.clone() else { continue };
-        if !recording.done() {
-            let began = std::time::Instant::now();
-            recording.wait(true);
-            let us = began.elapsed().as_micros() as u64;
-            add(WAITS, 1);
-            add(WAIT_US, us);
-            STATS[WAIT_MOST_US].fetch_max(us, Relaxed);
-        }
+        let Some(recording) = recording else { continue };
+        wait_counted(&recording);
         let back = recording.back();
         if !back.is_null() {
             out.push(back);
         }
     }
     out
+}
+
+/// womm (`LARP_WAIT_HELP=1`, runtime only): before a submission waits
+/// for its lists in order, the waiting thread translates itself, last first,
+/// each of them no thread of ours has taken yet (still among [`READY`]), so
+/// it works instead of sleeping while a thread of ours finishes the first.
+/// A list is translated by one thread in order whoever runs it, so the
+/// lists of ours come out the same.
+fn help<'a>(recordings: impl DoubleEndedIterator<Item = &'a Arc<Recording>>) {
+    if !crate::perf_flags::env_opt_in(&ON_HELP, "LARP_WAIT_HELP", "womm: a waiting submission translates its untaken lists") {
+        return;
+    }
+    // Not inside a global table's rewrite: a draw translated here would
+    // wait for the rewrite this thread is in ([`Front::hand_over`]).
+    if REWRITING.get() {
+        return;
+    }
+    let mut helped = 0;
+    for recording in recordings.rev() {
+        if !recording.done() && recording.claim() {
+            recording.run_guarded();
+            helped += 1;
+        }
+    }
+    if helped > 0 {
+        add(HELPED, helped);
+    }
+}
+static ON_HELP: OnceLock<bool> = OnceLock::new();
+
+/// The title list's recording, closed and marked submitted (as
+/// [`submitted`] does on the title's thread), not waited for.
+fn take_one(l: This) -> Option<Arc<Recording>> {
+    let front = front(l);
+    front.close();
+    front.submitted = true;
+    front.recording.clone()
+}
+
+/// Waits until `recording` is translated to its end, counted for the 30-s
+/// line as [`submitted`]'s waits are: the microseconds waited (0: done).
+fn wait_counted(recording: &Arc<Recording>) -> u64 {
+    if recording.done() {
+        return 0;
+    }
+    // womm: what stood behind the wait when it began (30-s line).
+    let backlog = recording.handed.load(Acquire).saturating_sub(recording.translated.load(Acquire));
+    let busy = BUSY.load(Relaxed);
+    let ready = held(&READY).len() as u64;
+    add(WAIT_BACKLOG, backlog);
+    STATS[WAIT_BACKLOG_MOST].fetch_max(backlog, Relaxed);
+    add(WAIT_READY, ready);
+    if busy >= threads() {
+        add(WAIT_ALL_BUSY, 1);
+    }
+    if !held(&recording.inner).scheduled {
+        // No thread was on it: queued behind others, or just handed over.
+        add(WAIT_UNTAKEN, 1);
+    }
+    let began = std::time::Instant::now();
+    recording.wait(true);
+    let us = began.elapsed().as_micros() as u64;
+    add(WAITS, 1);
+    add(WAIT_US, us);
+    STATS[WAIT_MOST_US].fetch_max(us, Relaxed);
+    us.max(1)
+}
+
+/// womm `LARP_SUBMIT_AHEAD` (`crate::submitahead`): on the title's
+/// thread, the recordings of a submission's lists, each closed and marked
+/// submitted as [`submitted`] does, not waited for; `None` (nothing taken)
+/// if a list is not written down. The `Arc`s keep each recording and its
+/// list of ours: a reset of the title list after the call begins a new
+/// recording ([`Front::begin`]) and leaves this one alone (it is marked
+/// submitted, so not abandoned), and its list of ours goes back to the pool
+/// only when the last `Arc` goes ([`Recording`]'s drop).
+pub(crate) fn take_submitted(lists: &[This]) -> Option<Vec<Arc<Recording>>> {
+    if !lists.iter().all(|&l| is_front(l)) {
+        return None;
+    }
+    Some(lists.iter().filter_map(|&l| take_one(l)).collect())
+}
+
+/// The lists of ours of recordings [`take_submitted`] took, in order, each
+/// waited for until translated to its end (on any thread), and the
+/// microseconds waited in all.
+pub(crate) fn finish_submitted(recordings: &[Arc<Recording>]) -> (Vec<This>, u64) {
+    help(recordings.iter());
+    let mut us = 0;
+    let mut out = Vec::with_capacity(recordings.len());
+    for recording in recordings {
+        us += wait_counted(recording);
+        let back = recording.back();
+        if !back.is_null() {
+            out.push(back);
+        }
+    }
+    (out, us)
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -788,7 +908,17 @@ const CHUNKS_INLINE: usize = 4;
 /// trial, and of them those that switched from the title's threads to ours.
 const REFLEX_FRAMES: usize = 5;
 const REFLEX_SWITCHES: usize = 6;
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// womm: per wait for a whole list, at its start: chunks not yet
+/// translated (sum, most), lists among READY (sum), waits with every thread
+/// of ours busy, waits on a list no thread was translating.
+const WAIT_BACKLOG: usize = 7;
+const WAIT_BACKLOG_MOST: usize = 8;
+const WAIT_READY: usize = 9;
+const WAIT_ALL_BUSY: usize = 10;
+const WAIT_UNTAKEN: usize = 11;
+/// womm `LARP_WAIT_HELP`: lists a waiting submission translated itself.
+const HELPED: usize = 12;
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Threads of ours translating now.
 static BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -875,6 +1005,18 @@ fn watch(now: std::time::Instant) {
     let take = |i: usize| STATS[i].swap(0, Relaxed);
     let (waits, us, most, ours, inline) = (take(WAITS), take(WAIT_US), take(WAIT_MOST_US), take(CHUNKS_OURS), take(CHUNKS_INLINE));
     let (short, switched) = (take(REFLEX_FRAMES), take(REFLEX_SWITCHES));
+    let (backlog, backlog_most, ready_sum, all_busy, untaken) =
+        (take(WAIT_BACKLOG), take(WAIT_BACKLOG_MOST), take(WAIT_READY), take(WAIT_ALL_BUSY), take(WAIT_UNTAKEN));
+    let helped = take(HELPED);
+    let per = |n: u64| if waits == 0 { 0.0 } else { n as f64 / waits as f64 };
+    tracing::info!(
+        "womm wait causes, last 30 s: at a wait's start, chunks of its list untranslated {:.2} on average (most {backlog_most}), \
+         lists queued for a thread {:.2} on average, every thread busy in {all_busy} waits, no thread on the list in {untaken} waits; \
+         lists a waiting submission translated itself (LARP_WAIT_HELP) {helped}; chunk size {} words",
+        per(backlog),
+        per(ready_sum),
+        chunk(),
+    );
     tracing::info!(
         "womm deferred lists, last 30 s: {waits} submissions waited for translation, {:.1} ms in all (longest {:.2} ms); \
          chunks translated by threads of ours {ours}, by the title's own {inline}; queued now {}, threads busy {}/{}, deferring {}; \

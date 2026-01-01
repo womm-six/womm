@@ -185,6 +185,16 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    // womm (`LARP_FORCE_STEREO=1`): the title's own stereo flag set before its
+    // initializer, so it renders a plain stereo bed instead of spatial objects (the
+    // fallback below sets the same byte; here it is asked for from the start).
+    if std::env::var("LARP_FORCE_STEREO").is_ok_and(|v| v.trim() == "1") {
+        let p = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
+        if !p.is_null() {
+            // SAFETY: the title's own flag byte in its mapped, writable image.
+            unsafe { p.write_volatile(1) };
+        }
+    }
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };

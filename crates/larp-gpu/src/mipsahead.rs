@@ -139,7 +139,11 @@ pub(crate) const FOUND: usize = 3;
 pub(crate) const ON_SEND: usize = 4;
 pub(crate) const ON_SEND_US: usize = 5;
 pub(crate) const ON_SEND_LONGEST: usize = 6;
-pub(crate) const N: usize = 7;
+/// womm tex (`LARP_MIPS_EDGE`): shown textures taken past the front;
+/// makings that went one at a time (over the target).
+pub(crate) const SHOWN_FIRST: usize = 7;
+pub(crate) const GATED: usize = 8;
+pub(crate) const N: usize = 9;
 static C: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 /// The counters since the last call, cleared.
@@ -210,7 +214,7 @@ fn work() {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if !q.paused
-                    && let Some(h) = q.waiting.pop_front()
+                    && let Some(h) = take(&mut q.waiting)
                 {
                     q.busy += 1;
                     break h;
@@ -228,6 +232,37 @@ fn work() {
     }
 }
 
+/// The next texture to make: the front, or with `LARP_MIPS_EDGE`
+/// (`crate::texedge`) the first one a list may read already (shown, or a
+/// loaded handle's) within [`crate::texedge::LOOK_SHOWN`] of it. Exact: each
+/// is made by the same call whoever makes it, in whatever order.
+fn take(waiting: &mut VecDeque<Arc<Hosted>>) -> Option<Arc<Hosted>> {
+    if crate::texedge::mips_edge()
+        && let Some(i) = waiting
+            .iter()
+            .take(crate::texedge::LOOK_SHOWN)
+            .position(|h| (h.shown() || h.loaded()) && h.made().is_none() && !h.unmade())
+    {
+        if i > 0 {
+            C[SHOWN_FIRST].fetch_add(1, Relaxed);
+        }
+        return waiting.remove(i);
+    }
+    waiting.pop_front()
+}
+
+/// womm tex (`LARP_MIPS_EDGE`): held over a making while the card's use
+/// is over the target, so our threads make one texture at a time there.
+static EDGE_GATE: Mutex<()> = Mutex::new(());
+
+/// womm tex (`LARP_TEX_COMPACT`, `crate::texcompact`): the same gate
+/// for a texture moved to a fuller heap, so a move's driver calls never
+/// overlap an ahead making at the edge either.
+pub(crate) fn edge_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
+    (crate::texedge::mips_edge() && crate::cardmem::over_target())
+        .then(|| EDGE_GATE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// One texture taken from the queue, made once the window has room,
 /// unless the send or a slot made it meanwhile.
 fn make(hosted: &Hosted) {
@@ -239,8 +274,31 @@ fn make(hosted: &Hosted) {
         C[FOUND].fetch_add(1, Relaxed);
         return;
     }
+    let gate = (crate::texedge::mips_edge() && crate::cardmem::over_target()).then(|| {
+        C[GATED].fetch_add(1, Relaxed);
+        EDGE_GATE.lock().unwrap_or_else(|e| e.into_inner())
+    });
+    if hosted.made().is_some() || hosted.unmade() {
+        C[FOUND].fetch_add(1, Relaxed);
+        return;
+    }
     let at = Instant::now();
+    // womm (`LARP_AHEAD_SKIP=1`): another
+    // mip-ahead thread already making this texture: go on to the next one
+    // instead of blocking on its making (a driver stall there held both
+    // threads). The texture is still made once, by the other thread.
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::perf_flags::env_opt_in(&SKIP, "LARP_AHEAD_SKIP", "womm: mip-ahead threads skip a texture another one is making")
+        && !hosted.claim_making()
+    {
+        drop(gate);
+        C[FOUND].fetch_add(1, Relaxed);
+        return;
+    }
+    hosted.set_making(true);
     let _ = hosted.texture(Maker::Drain);
+    hosted.set_making(false);
+    drop(gate);
     let us = at.elapsed().as_micros() as u64;
     charge(us);
     C[AHEAD].fetch_add(1, Relaxed);

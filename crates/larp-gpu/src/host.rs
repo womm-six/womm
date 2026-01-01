@@ -634,6 +634,8 @@ impl Spans {
 }
 
 mod copy_stream;
+/// womm (port of upstream #3326 e1a64d2c): large late submissions split into closed groups.
+pub(crate) mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -1725,12 +1727,28 @@ fn bury_late() {
             continue;
         }
         let (grace, cap) = texture_grace(kind);
+        // womm tex (`LARP_GRACE_EDGE_MB`): a lower cap for streamed
+        // textures while the card's use is over the target, for those in
+        // the grace at least `LARP_GRACE_EDGE_MIN_MS` (the title's late
+        // reads come up to 15 s after it let a texture go).
+        let edge = if kind == STREAMED
+            && let Some(edge) = crate::texedge::grace_edge()
+            && crate::cardmem::over_target()
+        {
+            Some((cap.min(edge), crate::texedge::grace_edge_min()))
+        } else {
+            None
+        };
         let mut out = Vec::new();
         {
             let mut late = GRACE_HELD[kind].lock().unwrap_or_else(|e| e.into_inner());
             while let Some((since, bytes, _)) = late.front() {
                 let age = since.elapsed();
                 if age < grace {
+                    let cap = match edge {
+                        Some((edge, least)) if age >= least => edge,
+                        _ => cap,
+                    };
                     if stats[1].load(Ordering::Relaxed) <= cap {
                         break;
                     }
@@ -1763,6 +1781,27 @@ fn bury_late() {
     {
         tracing::info!("{}", late_note());
     }
+}
+
+/// womm tex (`LARP_TEX_COMPACT`, `crate::texcompact`): the bytes the
+/// streamed textures' grace holds under its cap now (the lower
+/// `LARP_GRACE_EDGE_MB` cap while over the target, as [`bury_late`]). The
+/// compaction moves only while its old textures fit there, so they never
+/// push a released texture out of its grace early.
+pub(crate) fn streamed_grace_room() -> u64 {
+    let (_, mut cap) = texture_grace(STREAMED);
+    if let Some(edge) = crate::texedge::grace_edge()
+        && crate::cardmem::over_target()
+    {
+        cap = cap.min(edge);
+    }
+    cap.saturating_sub(GRACE_STATS[STREAMED][1].load(Ordering::Relaxed))
+}
+
+/// womm vram-cut, for the session watch's minute: the bytes of title
+/// texture objects and of streamed textures in their grace now.
+pub(crate) fn grace_bytes() -> [u64; 2] {
+    [0, 1].map(|kind| GRACE_STATS[kind][1].load(Ordering::Relaxed))
 }
 
 /// For the removal's report and the minute's line: the textures in their
@@ -3831,6 +3870,24 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// womm (port of skuza-oss/vodka 6ccc959, GPL-3.0): places of a list's `used_lately`
+/// ([`HostList::uses`]).
+const USED_LATELY: usize = 8;
+
+/// The place of host copy `copy` in a list's `used_lately`.
+#[inline(always)]
+fn used_lately_slot(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize
+}
+
+/// womm: whether [`HostList::uses`] answers a list's repeat of its last use of a texture
+/// from `used_lately` with no lock and no lookup (`LARP_USES_CACHE`, opt-in: `=1` on; unset or
+/// `0` = as before). Runtime-only, exact.
+pub(crate) fn uses_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_opt_in(&ON, "LARP_USES_CACHE", "lock-free cache of a list's last texture use (vodka 6ccc959)")
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3845,6 +3902,16 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// womm (`LARP_USES_CACHE`, vodka 6ccc959): the last use of a texture
+    /// [`HostList::uses`] noted, by the texture's place: its host copy (0 for none) and
+    /// the state wanted. Written with `named` locked; a use the cache may not answer
+    /// (the layer's own texture, a write the copy back follows) empties its place, so a
+    /// place holding a copy holds that copy's last use. The same use again changes
+    /// nothing a [`Named`] holds and answers false. Emptied with `named`
+    /// ([`HostList::clear`]); `named` holds the copy, so its address is not reused while
+    /// it stands here.
+    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
+    used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6519,6 +6586,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+const WHY_POOL: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -6527,7 +6595,7 @@ const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -7956,7 +8024,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
+         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -7971,6 +8039,7 @@ fn late_line(frames: f64) {
         s[WHY_RUN],
         s[WHY_MOST],
         s[WHY_FENCE],
+        s[WHY_POOL],
         s[13],
         s[14],
     );
@@ -7994,7 +8063,8 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
+             view slots of a replaced alias pool {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
@@ -8002,6 +8072,7 @@ fn late_line(frames: f64) {
             w[WHY_RUN],
             w[WHY_MOST],
             w[WHY_FENCE],
+            w[WHY_POOL],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -8613,6 +8684,8 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                used_lately_copy: Default::default(),
+                used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -9603,6 +9676,10 @@ impl Host {
             crate::cardzones::layer(&small.1, true, "layer: mip handles' copies");
             small
         };
+        // womm tex: the record + submit's parts (`crate::texedge::Split`).
+        let got = std::time::Instant::now();
+        let made_before = call.texture_us();
+        let (mut closing, mut executing, mut executed) = (got, got, got);
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -9681,13 +9758,16 @@ impl Host {
                 if !on_copy {
                     crate::cardzones::layer_close(&list);
                 }
+                closing = std::time::Instant::now();
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    executing = std::time::Instant::now();
                     if on_copy {
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     } else {
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     }
+                    executed = std::time::Instant::now();
                     Ok(())
                 })?;
                 Ok(())
@@ -9704,7 +9784,15 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
-        call.recorded(recording.elapsed().as_micros() as u64);
+        let us = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_micros() as u64;
+        let split = crate::texedge::Split {
+            get: us(recording, got),
+            record: us(got, closing).saturating_sub(call.texture_us() - made_before),
+            close: us(closing, executing),
+            execute: us(executing, executed),
+            signal: us(executed, std::time::Instant::now()),
+        };
+        call.recorded(recording.elapsed().as_micros() as u64, split);
         for s in &seen {
             s.hosted.drained();
         }
@@ -11777,9 +11865,55 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        self.execute_late_via(lists, order, queue, after, &mut |lists, order, queue, after| {
+            self.execute_late_on(lists, order, queue, after)
+        });
+    }
+
+    /// womm (port of upstream #3326 e1a64d2c, `LARP_SEND_AS_PREPARED`): runs `send` with
+    /// the submission lock held, after the fed heap's flush and the sweep a submission does
+    /// before it takes the lock ([`Host::submit`]): the groups of a split submission are
+    /// planned and sent with no other submission between them ([`sendprep`]).
+    pub(super) fn send_held(&self, send: impl FnOnce(&mut [u64; 2])) {
+        {
+            let _zones = crate::submitzones::submission();
+            crate::submitzones::to(crate::submitzones::Place::FeedFlush);
+            crate::heapfeed::flush_batches();
+            crate::submitzones::to(crate::submitzones::Place::Sweep);
+            self.sweep(true);
+        }
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        send(&mut submitted);
+    }
+
+    /// womm (port of upstream #3326 e1a64d2c, `LARP_SEND_AS_PREPARED`): a group of a
+    /// split submission ([`sendprep`]) as [`Host::execute_late`] does a whole one, under the
+    /// submission lock its caller holds for every group (`submitted`).
+    pub(super) fn execute_late_held(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) {
+        self.execute_late_via(lists, order, queue, after, &mut |lists, order, queue, after| {
+            self.execute_late_on_held(submitted, lists, order, queue, after)
+        });
+    }
+
+    /// [`Host::execute_late`], each run going to its host queue by `send`.
+    fn execute_late_via(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        send: &mut dyn FnMut(Vec<crate::list::Detached>, Vec<usize>, usize, [u64; 2]),
+    ) {
         use crate::queues::{COMPUTE, GRAPHICS};
         if queue != COMPUTE || !crate::queues::compute_lists() || order.is_empty() {
-            return self.execute_late_on(lists, order, queue, after);
+            return send(lists, order, queue, after);
         }
         // asyncq: a title compute submission whose lists are all compute lists runs on the
         // compute queue, behind the graphics queue's work of earlier compute submissions sent
@@ -11790,7 +11924,7 @@ impl Host {
         if !order.iter().any(|&i| direct(i)) {
             let mut after = after;
             after[GRAPHICS] = after[GRAPHICS].max(COMPUTE_BEHIND.load(Ordering::Acquire));
-            return self.execute_late_on(lists, order, COMPUTE, after);
+            return send(lists, order, COMPUTE, after);
         }
         // The runs of one kind, in order: (graphics?, places in `order`).
         let mut runs: Vec<(bool, Vec<usize>)> = Vec::new();
@@ -11826,7 +11960,7 @@ impl Host {
             crate::queues::ASYNCQ[crate::queues::ASYNCQ_REROUTED].fetch_add(1, Ordering::Relaxed);
             let mut after = after;
             after[COMPUTE] = after[COMPUTE].max(self.signalled[COMPUTE].load(Ordering::Acquire));
-            self.execute_late_on(lists, order, GRAPHICS, after);
+            send(lists, order, GRAPHICS, after);
             COMPUTE_BEHIND.fetch_max(self.signalled[GRAPHICS].load(Ordering::Acquire), Ordering::AcqRel);
             return;
         }
@@ -11856,11 +11990,11 @@ impl Host {
             if graphics {
                 crate::queues::ASYNCQ[crate::queues::ASYNCQ_REROUTED].fetch_add(1, Ordering::Relaxed);
                 after[COMPUTE] = after[COMPUTE].max(self.signalled[COMPUTE].load(Ordering::Acquire));
-                self.execute_late_on(own, run_order, GRAPHICS, after);
+                send(own, run_order, GRAPHICS, after);
                 COMPUTE_BEHIND.fetch_max(self.signalled[GRAPHICS].load(Ordering::Acquire), Ordering::AcqRel);
             } else {
                 after[GRAPHICS] = after[GRAPHICS].max(COMPUTE_BEHIND.load(Ordering::Acquire));
-                self.execute_late_on(own, run_order, COMPUTE, after);
+                send(own, run_order, COMPUTE, after);
             }
         }
     }
@@ -11883,6 +12017,41 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        self.join_flight(lists, order, sent);
+        drop(submitted);
+    }
+
+    /// [`Host::execute_late_on`] under the submission lock its caller holds (`submitted`):
+    /// a group of a split submission (womm, [`sendprep`]).
+    fn execute_late_on_held(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        late_threads();
+        let sent = {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            self.submit_group(submitted, &runs, queue, after)
+        };
+        let Some(sent) = sent else {
+            // (Not reached: a submission sent ahead always comes back.)
+            crate::list::recycle(lists, &order);
+            return;
+        };
+        self.join_flight(lists, order, sent);
+    }
+
+    /// What [`Host::execute_late_on`] does once its lists are sent: they join the line of
+    /// flights as one flight (with the submission lock held by the caller).
+    fn join_flight(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, sent: Sent) {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -11936,7 +12105,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -12109,6 +12277,36 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    /// Has the heaps of the alias pool's layouts the title replaced let go
+    /// (`crate::poolheap` `replaced_due`): the view slots that still show a
+    /// resource placed there are made again from their records. The flights
+    /// are settled first, only if there is such a slot: none reads a slot
+    /// while it is written. Called under the submission lock, whose value is
+    /// `submitted`, at time `now` ([`now_ms`]).
+    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
+        // (womm: no layout is made while the pool does not share.)
+        if !crate::cardmem::share_pool() {
+            return;
+        }
+        let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
+        let slots = crate::descriptor::slots_placed_in(&heaps);
+        let let_go = if slots.is_empty() {
+            vec![0; heaps.len()]
+        } else {
+            self.settle(submitted, WHY_POOL);
+            crate::descriptor::remake_placed_in(&slots, &heaps)
+        };
+        crate::poolheap::replaced_looked(now, &heaps, &let_go);
+    }
+
+    /// [`Host::let_replaced_pools_go`] at time `now`, as a submission then
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn let_replaced_pools_go_at(&self, now: u64) {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.let_replaced_pools_go(&mut submitted, now);
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -12146,9 +12344,72 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        self.submit_body(
+            submitted,
+            active,
+            #[cfg(feature = "diagnostics")]
+            (called, locked),
+            runs,
+            late,
+            own,
+            queue,
+            after,
+        )
+    }
+
+    /// womm (port of upstream #3326 e1a64d2c, `LARP_SEND_AS_PREPARED`): one group of a
+    /// late submission split by [`sendprep`], sent under the submission lock its caller holds
+    /// for all the groups (`submitted`). As [`Host::submit`] with `late`, without its sweep
+    /// (done once for all the groups, before the lock) and its lock.
+    fn submit_group(&self, submitted: &mut [u64; 2], runs: &[&HostList], queue: usize, after: [u64; 2]) -> Option<Sent> {
+        #[cfg(feature = "diagnostics")]
+        let _fed = crate::heapfeed::Submitting::to(queue);
+        let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::FeedFlush);
+        crate::heapfeed::flush_batches();
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
+        #[cfg(feature = "diagnostics")]
+        let called = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::submission_begins();
+        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        #[cfg(feature = "diagnostics")]
+        let locked = std::time::Instant::now();
+        self.submit_body(
+            submitted,
+            active,
+            #[cfg(feature = "diagnostics")]
+            (called, locked),
+            runs,
+            true,
+            false,
+            queue,
+            after,
+        )
+        .map(|(_, sent)| sent)
+    }
+
+    /// The rest of [`Host::submit`] once the submission lock is held: `submitted` is its
+    /// guard (or, for a group of a split submission, [`Host::submit_group`], the value under a
+    /// guard the caller keeps; dropping it then lets nothing go).
+    #[allow(clippy::too_many_arguments)]
+    fn submit_body<G: std::ops::DerefMut<Target = [u64; 2]>>(
+        &self,
+        mut submitted: G,
+        active: ActiveGuard,
+        #[cfg(feature = "diagnostics")] timed: (std::time::Instant, std::time::Instant),
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<(G, Sent)> {
+        #[cfg(feature = "diagnostics")]
+        let (called, locked) = timed;
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -12177,6 +12438,8 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        // (By the clock as this submission's `sweep` moved it.)
+        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed));
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -13292,7 +13555,13 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.clear();
+            for copy in &self.used_lately_copy {
+                copy.store(0, Ordering::Relaxed);
+            }
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -13357,6 +13626,20 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        // womm (`LARP_USES_CACHE`, vodka 6ccc959): the same use as the list's last one of
+        // this texture changes nothing below and answers false. Not for the layer's own
+        // textures, writes the copy back follows, or diagnostics builds (they look at every use).
+        let copy_at = std::sync::Arc::as_ptr(copy) as usize;
+        let cache = uses_cache();
+        let cacheable = cache && !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let place = used_lately_slot(copy_at);
+        if cacheable
+            && self.used_lately_copy[place].load(Ordering::Acquire) == copy_at
+            && self.used_lately_wanted[place].load(Ordering::Acquire) == wanted
+            && self.used_lately_copy[place].load(Ordering::Acquire) == copy_at
+        {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -13381,6 +13664,14 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if cacheable {
+                // The copy is emptied first, so a reader never pairs it with another's state.
+                self.used_lately_copy[place].store(0, Ordering::Release);
+                self.used_lately_wanted[place].store(wanted, Ordering::Release);
+                self.used_lately_copy[place].store(copy_at, Ordering::Release);
+            } else if cache {
+                self.used_lately_copy[place].store(0, Ordering::Release);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -16190,6 +16481,7 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         crate::list::thin_frame(now);
+        crate::submitahead::frame(now);
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
@@ -21001,6 +21293,8 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            used_lately_copy: Default::default(),
+            used_lately_wanted: Default::default(),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),

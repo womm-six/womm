@@ -68,6 +68,7 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_size(device: *mut c_void, desc: *const D3D12_RESOURCE_DESC) -> u64;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_piece(
@@ -86,11 +87,37 @@ unsafe extern "C" {
     fn larp_d3d12ma_let_go(piece: *mut c_void);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
     fn larp_d3d12ma_release_aged(heaps: *mut c_void, min_age_ms: u64);
+    fn larp_d3d12ma_fast_refuse(on: i32);
+    fn larp_d3d12ma_best_fit(heaps: *mut c_void, on: i32);
+    fn larp_d3d12ma_last_times(out: *mut u64);
+    // womm tex (`LARP_TEX_COMPACT`, `crate::texcompact`).
+    fn larp_d3d12ma_heap_of(texture: *mut c_void) -> u64;
+    fn larp_d3d12ma_usage(heaps: *mut c_void, out: *mut u64, cap: u64, revisions: *mut u64) -> u64;
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        refusal: *mut u32,
+        heaps_out: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_released(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+/// womm (upstream #3700 8a462bc6): whether D3D12 Memory Allocator's TLSF search refuses a
+/// request no free piece of a heap can hold without walking every free piece
+/// (`LARP_D3D12MA_FAST_REFUSE`, opt-in: `=1` on; unset or `0` = as released). The same block and
+/// offset for every request; only the cost of a refusal changes. Runtime-only.
+pub(crate) fn fast_refuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_opt_in(&ON, "LARP_D3D12MA_FAST_REFUSE", "D3D12MA heaps refuse without a full walk (#3700)")
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -117,8 +144,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
+                    larp_d3d12ma_fast_refuse(i32::from(fast_refuse()));
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
                     larp_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed));
+                    // womm vram-cut (`LARP_TEXHEAP_BEST_FIT`): said before
+                    // the first piece is taken.
+                    larp_d3d12ma_best_fit(allocator, crate::vramcut::best_fit().into());
                     Ok(Allocator(allocator))
                 })()
             };
@@ -154,6 +185,8 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
+    // womm tex: the making timed, split by the shim when slow.
+    let began = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -169,6 +202,29 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    let took = began.elapsed();
+    if took >= crate::texedge::SLOW_MAKE {
+        let mut times = [0u64; 4];
+        // SAFETY: four words of ours; the shim's figures of this thread's last call.
+        unsafe { larp_d3d12ma_last_times(times.as_mut_ptr()) };
+        // womm: what was made, to find what the driver's bursts share.
+        // SAFETY: `desc` is a whole description the caller holds.
+        let d = unsafe { &*desc };
+        let what = format!(
+            "{:?} {}x{}x{} mips {} format {} samples {} layout {} flags {:#x} alignment {}",
+            d.Dimension.0,
+            d.Width,
+            d.Height,
+            d.DepthOrArraySize,
+            d.MipLevels,
+            d.Format.0,
+            d.SampleDesc.Count,
+            d.Layout.0,
+            d.Flags.0,
+            d.Alignment
+        );
+        crate::texedge::slow_make(took, times, how, grow, bytes, &what);
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -453,6 +509,85 @@ pub(crate) fn release_aged_spares() {
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_release_aged(allocator.0, SPARE_GRACE_MS) };
+}
+
+// ---------------------------------------------------------------------------
+// womm tex (`LARP_TEX_COMPACT`, `crate::texcompact`): heap compaction,
+// ported from vodka 0.7.2 (LarpCity PR #5691). `d3d12ma/shim.cpp` has the
+// allocator's side.
+
+/// The heap of the pools `texture` was placed in, as a number (never 0);
+/// `None` for a texture with a heap of its own, or one not placed here.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    ALLOCATOR.get()?.as_ref()?;
+    // SAFETY: the caller's live texture; a plain query of its private data.
+    let heap = unsafe { larp_d3d12ma_heap_of(texture.as_raw()) };
+    (heap != 0).then_some(heap)
+}
+
+/// The most heaps [`usage`] says: 64 GiB of heaps.
+const USAGE_MOST: usize = 1024;
+
+/// The heaps of the two pools a texture may move within (no targets, and
+/// those on 4 KiB): each heap's number, the bytes of its pieces and its
+/// pool; with each pool's revision (a number that moves with every piece
+/// taken or given back there). `None` before the first texture.
+pub(crate) fn usage() -> Option<(Vec<crate::texcompact::plan::HeapUse>, [u64; 3])> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut raw = vec![0u64; USAGE_MOST * 3];
+    let mut revisions = [0u64; 3];
+    // SAFETY: the allocator is live for the run; `raw` has room for
+    // `USAGE_MOST` triples, `revisions` for three numbers.
+    let n = unsafe { larp_d3d12ma_usage(allocator.0, raw.as_mut_ptr(), USAGE_MOST as u64, revisions.as_mut_ptr()) };
+    let heaps = raw
+        .chunks_exact(3)
+        .take(n as usize)
+        .map(|t| crate::texcompact::plan::HeapUse { heap: t[0], used: t[1], pool: t[2] as u8 })
+        .collect();
+    Some((heaps, revisions))
+}
+
+/// A texture like `old` (its description, in the copy-destination state),
+/// placed in the free space of a heap of the same pool that holds more than
+/// `old`'s heap: no heap is made for it. `Ok` with the texture, its piece's
+/// bytes and the two heaps (from, to); `Err` with the shim's refusal (0:
+/// the driver or not movable, 1: no room, 2: room only in a heap that holds
+/// no more). `old` is left as it is: the caller copies it into the new
+/// texture and lets it go, and its heap empties with the last.
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Result<(ID3D12Resource, u64, [u64; 2]), u32> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return Err(0) };
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut refusal, mut heaps) = (0u64, 0u32, [0u64; 2]);
+    // SAFETY: the allocator, the device and `old` are live; the out
+    // pointers are ours (two numbers for `heaps`).
+    let made = unsafe {
+        larp_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            &mut texture,
+            &mut bytes,
+            &mut refusal,
+            heaps.as_mut_ptr(),
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return Err(refusal);
+    }
+    crate::made::at("texture moved to a fuller heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Ok((unsafe { ID3D12Resource::from_raw(texture) }, bytes, heaps))
+}
+
+/// The pools' heaps given back since the start, and their bytes.
+pub(crate) fn released() -> [u64; 2] {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return [0, 0] };
+    let (mut count, mut bytes) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { larp_d3d12ma_released(allocator.0, &mut count, &mut bytes) };
+    [count, bytes]
 }
 
 #[cfg(test)]
@@ -803,4 +938,12 @@ mod tests {
             quiet("every texture released");
         }
     }
+}
+
+/// womm: `desc`'s bytes as `GetResourceAllocationInfo` answers
+/// them, through the allocator shim's size cache (`LARP_SIZE_CACHE`) when it is on, so a texture
+/// just made is not asked about again (under paging that second ask stalled 86-152 ms).
+pub(crate) fn cached_size(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> u64 {
+    // SAFETY: a live device and a description on the stack.
+    unsafe { larp_d3d12ma_size(device.as_raw(), desc) }
 }

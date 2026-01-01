@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 45] = [
+const RUNTIME_ONLY: [&str; 85] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -116,6 +116,73 @@ const RUNTIME_ONLY: [&str; 45] = [
     // womm mip-nowait (`crate::mipsahead`): which thread makes a mip op's host texture and
     // which queued mip ops a send takes, never a pipeline.
     "LARP_MIPS_NOWAIT",
+    // womm (upstream PR #6369): which RT builds are refused for overrunning the title's
+    // range (`crate::rt::range_guard`): recorded work only, never a pipeline.
+    "LARP_RT_RANGE_GUARD",
+    // womm (upstream #3700): D3D12MA's search cost on a refusal (`crate::texheap`), same placements.
+    "LARP_D3D12MA_FAST_REFUSE",
+    // womm tex (`crate::texedge`): the mip-ahead threads' order and overlap, the streamed
+    // grace's cap at the budget's edge, a budget cap and ballast heaps for tests: memory and
+    // host timing only, never a pipeline.
+    "LARP_MIPS_EDGE",
+    "LARP_GRACE_EDGE_MB",
+    "LARP_GRACE_EDGE_MIN_MS",
+    "LARP_MEM_SAMPLE_MS",
+    // womm: one heap of placed buffers made at a time per kind: host timing only.
+    "LARP_HEAP_SINGLE",
+    "LARP_VRAM_BUDGET_MB",
+    "LARP_VRAM_BALLAST_MB",
+    // womm (upstream bd6d34c2/3f516a15/59e52248): whether the alias pool's host copies share
+    // heaps (`crate::cardmem::share_pool`) and discarded pooled textures get zeros
+    // (`crate::barriers::alias_zero`): memory placement and recorded clears, never a pipeline.
+    "LARP_ALIAS_SHARE",
+    "LARP_ALIAS_ZERO",
+    // womm vram-cut (`crate::vramcut`): where streamed textures are placed in the layer's heaps,
+    // how many empty heaps are kept, and when an empty geometry buffer goes back; never a pipeline.
+    "LARP_TEXHEAP_BEST_FIT",
+    "LARP_SPARES_EDGE",
+    "LARP_GEOMETRY_GIVE_BACK",
+    // womm geo-pack: where a new geometry piece is placed among the large buffers; never a pipeline.
+    "LARP_GEOMETRY_PACK",
+    "LARP_AHEAD_SKIP",
+    // womm (upstream #3326 e1a64d2c): whether a large late submission goes to the card in
+    // two closed groups (`crate::host::sendprep`): submission order only, never a pipeline.
+    "LARP_SEND_AS_PREPARED",
+    // womm (upstream #6364 245c7f9d): whether RT updates take their full build's decoded
+    // indices and updates of a compacted structure skip the compacted size (`crate::rt::index_reuse`):
+    // recorded work only, never a pipeline.
+    "LARP_RT_INDEX_REUSE",
+    // womm (upstream #6433 8a16dd97): whether owned-copy heaps are made outside the slab lock
+    // (`crate::ownedslab::lock_trim`): heap creation timing only, never a pipeline.
+    "LARP_LOCK_TRIM",
+    // womm: the XMA decoder's thread priority, park time and decode-ahead (`larp_hle` audio)
+    // and the list threads' priority (`crate::list::thin`): audio and scheduling only, never a pipeline.
+    "LARP_XMA_PRIORITY",
+    "LARP_XMA_PARK_US",
+    "LARP_XMA_AHEAD",
+    "LARP_LIST_NICE",
+    "LARP_USES_CACHE",
+    "LARP_SLOT_RETURN_SPLIT",
+    "LARP_JOIN_WAKE",
+    // womm size: the allocator shim keeps the host's size answers (exact; never a pipeline).
+    "LARP_SIZE_CACHE",
+    "LARP_XMA_EVENTS",
+    "LARP_FORCE_STEREO",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_LOOSE_SPLIT",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_REVERB_FINITE",
+    "LARP_AUDIO_TRACE",
+    "LARP_AUDIO_TRACE_GAP_MS",
+    "LARP_AUDIO_TRACE_WAKE_MS",
+    // womm (`crate::submitahead`): which thread prepares and sends the title's submissions
+    // and waits for their lists' translation; submission timing only, never a pipeline.
+    "LARP_SUBMIT_AHEAD",
+    "LARP_XMA_ATOMIC",
+    "LARP_WAIT_HELP",
+    // womm tex (`crate::texcompact`): streamed textures moved between the layer's heaps, the
+    // same bytes; memory placement only, never a pipeline.
+    "LARP_TEX_COMPACT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

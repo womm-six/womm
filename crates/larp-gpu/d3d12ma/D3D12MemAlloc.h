@@ -1045,10 +1045,17 @@ public:
     /** \brief larp: releases the completely empty blocks past the count of `SetSpareBlocks` that
     have been empty for `MinAgeMs` milliseconds or more, the oldest first, and never below the
     pool's minimum block count. Cheap when there are no more empty blocks than the count. */
-    void ReleaseAgedSpares(UINT64 MinAgeMs);
+    size_t ReleaseAgedSpares(UINT64 MinAgeMs);
 
     /** \brief larp: the completely empty blocks the pool holds now. */
     size_t GetEmptyBlockCount();
+
+    /** \brief larp (womm tex, LARP_TEX_COMPACT): the heap of each of the pool's blocks and the
+    bytes of the allocations in it, for the first `Cap` blocks; returns the count of blocks. */
+    size_t GetBlockUsage(ID3D12Heap** pHeaps, UINT64* pUsed, size_t Cap);
+
+    /** \brief larp (womm tex): a number that moves at every allocation and free in the pool. */
+    UINT64 GetRevision();
 
     /** \brief Begins defragmentation process of the current pool.
 
